@@ -214,7 +214,7 @@ def main():
             if layers != 48:
                 raise ValueError("expected all 48 Full encoder layers")
             model = convert(weights,args.bucket,layers,args.stage_layers)
-    model.short_description = "FlashASR Cohere Transcribe 2 Full Q8_0-derived encoder (3500 Mel frames)"
+    model.short_description = "PaceTranscribe Cohere Transcribe 2 Full Q8_0-derived encoder (3500 Mel frames)"
     model.save(str(args.output/"encoder-m3500.mlpackage"))
     manifest = {"schema_version":1,"source_gguf_sha256":digest,"source_gguf_bytes":args.model.stat().st_size,
                 "layers":layers,"mel_bucket":3500,"encoder_bucket":438,"width":1280,

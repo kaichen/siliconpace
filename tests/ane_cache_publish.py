@@ -33,12 +33,12 @@ class CachePublish(unittest.TestCase):
         def run(args, **kwargs):
             if "--output" in args:
                 return self.export(args)
-            self.assertEqual(args, ["flashasr", "--preload-ane", str(self.target)])
+            self.assertEqual(args, ["pacetranscribe", "--preload-ane", str(self.target)])
             self.assertTrue(self.compiled.is_dir())
             self.assertFalse(self.manifest.exists())
 
         with patch.object(subprocess, "run", side_effect=run) as process:
-            cache_encoder.prepare(self.model, self.target, "flashasr")
+            cache_encoder.prepare(self.model, self.target, "pacetranscribe")
         self.assertEqual(process.call_count, 2)
         self.assertTrue(self.manifest.is_file())
         self.assertEqual(set(self.root.iterdir()), {self.model, self.target})
@@ -53,7 +53,7 @@ class CachePublish(unittest.TestCase):
             raise subprocess.CalledProcessError(1, args)
 
         with patch.object(subprocess, "run", side_effect=run), self.assertRaises(subprocess.CalledProcessError):
-            cache_encoder.prepare(self.model, self.target, "flashasr")
+            cache_encoder.prepare(self.model, self.target, "pacetranscribe")
         self.assertEqual(self.manifest.read_text(), "previous")
         self.assertFalse(self.compiled.exists())
 
@@ -63,7 +63,7 @@ class CachePublish(unittest.TestCase):
             self.model.write_bytes(b"replacement")
 
         with patch.object(subprocess, "run", side_effect=run), self.assertRaises(ValueError):
-            cache_encoder.prepare(self.model, self.target, "flashasr")
+            cache_encoder.prepare(self.model, self.target, "pacetranscribe")
         self.assertEqual(list(self.root.iterdir()), [self.model])
 
 

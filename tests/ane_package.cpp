@@ -9,7 +9,7 @@ namespace fs=std::filesystem;
 
 int main() {
     Temp cache;
-    CHECK(setenv("FLASHASR_ANE_CACHE_DIR",cache.dir.c_str(),1)==0);
+    CHECK(setenv("PACETRANSCRIBE_ANE_CACHE_DIR",cache.dir.c_str(),1)==0);
     RunConfig config;
     config.ane=AneMode::adaptive;
     config.model=cache.dir/"source.gguf";

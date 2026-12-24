@@ -6,7 +6,8 @@ import os
 import subprocess
 import sys
 
-LOCK_PATH = os.environ.get("FLASHASR_GPU_LOCK", "/tmp/flashasr_gpu.lock")
+# Keep the same lock as older checkouts when benchmarking on one Mac.
+LOCK_PATH = os.environ.get("PACETRANSCRIBE_GPU_LOCK", os.environ.get("FLASHASR_GPU_LOCK", "/tmp/flashasr_gpu.lock"))
 
 
 def main() -> int:

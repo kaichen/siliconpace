@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Score FlashASR text against captions or validate a segments.jsonl v1 sidecar."""
+"""Score PaceTranscribe text against captions or validate a segments.jsonl v1 sidecar."""
 
 import argparse
 import html

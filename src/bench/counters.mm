@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "counters.hpp"
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -155,7 +156,7 @@ FileDigest sha256_file(const std::filesystem::path& file,bool verify) {
     if (input.fd<0) throw std::runtime_error("cannot hash file "+file.string());
     const auto identity_key=identity(input.fd);
     NSString* key=[NSString stringWithUTF8String:identity_key.c_str()];
-    const auto dir=std::filesystem::path(NSHomeDirectory().UTF8String)/".cache/flashasr";
+    const auto dir=app_cache(NSHomeDirectory().UTF8String);
     NSString* path=[NSString stringWithUTF8String:(dir/"digests.json").c_str()];
     if (!verify) {
         id cached=digest_entries(path)[key];

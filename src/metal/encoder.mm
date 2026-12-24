@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "encoder.hpp"
 #include <optional>
 #include <algorithm>
@@ -107,7 +108,7 @@ double Encoder::run_batch(Arena& arena,std::span<const Input> inputs,Buffer x,si
         const auto& l=m_.encoder[block];
         auto ff=[&](const FeedForward& layer) {
             static const bool fp32=[] {
-                const auto* value=std::getenv("FLASHASR_FP32_ENCODER_FFN");
+                const auto* value=app_env("FP32_ENCODER_FFN");
                 return value && std::string_view(value)=="1";
             }();
             const bool half=!fp32 && d%32==0 && f%32==0 && layer.gate.tensor->type==layer.up.tensor->type;

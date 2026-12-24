@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "package.hpp"
 #include "encoder.hpp"
 #include "coreml_export.hpp"
@@ -44,7 +45,7 @@ void prepare(AnePackage& package,const fs::path& model,std::string_view sha,bool
     if (fd<0) throw std::runtime_error(std::strerror(errno));
     NSFileHandle* log=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
     package.status="preparing";
-    if (wait) std::cerr<<"FlashASR: waiting for Core ML encoder (log: "<<package.log<<")\n";
+    if (wait) std::cerr<<"PaceTranscribe: waiting for Core ML encoder (log: "<<package.log<<")\n";
     if (flock(fd,LOCK_EX|(wait ? 0 : LOCK_NB))) {
         if (!wait && errno==EWOULDBLOCK) return;
         throw std::runtime_error(std::strerror(errno));
@@ -83,7 +84,7 @@ AnePackage resolve_ane_package(const RunConfig& config,std::string_view sha,Weig
     AnePackage package;
     @autoreleasepool {
         try {
-            const auto* override_dir=std::getenv("FLASHASR_ANE_CACHE_DIR");
+            const auto* override_dir=app_env("ANE_CACHE_DIR");
             if (!override_dir) {
                 // Keep existing manual installations working, including the
                 // original --ane path, but never reuse a different GGUF.
@@ -98,18 +99,24 @@ AnePackage resolve_ane_package(const RunConfig& config,std::string_view sha,Weig
                 throw std::runtime_error("no Core ML exporter for this weight format");
             if (override_dir && !*override_dir) throw std::runtime_error("Core ML cache disabled");
             const fs::path root=override_dir ? fs::absolute(override_dir) :
-                fs::path(NSHomeDirectory().fileSystemRepresentation)/".cache/flashasr/coreml";
+                app_cache(NSHomeDirectory().fileSystemRepresentation)/"coreml";
             package.directory=root/coreml_recipe/sha;
-            if (AneEncoder::has_package(package.directory,sha,true)) package.status="hit";
-            else if (replay) throw std::runtime_error("Core ML routing replay needs an existing package");
-            else prepare(package,fs::absolute(config.model),sha,config.ane==AneMode::encoder_only);
+            if (AneEncoder::has_package(package.directory,sha,true)) return {package.directory,{},"hit",{}};
+            // Only this rename changed the exporter metadata without changing the graph
+            // or dependencies. Future recipes must not inherit the old encoder.
+            if (std::string_view(coreml_recipe)=="full-s6-w8-26858a58e5e6a386") {
+                const auto previous=root/"full-s6-w8-ab74118a8488e514"/sha;
+                if (AneEncoder::has_package(previous,sha,true)) return {previous,{},"hit",{}};
+            }
+            if (replay) throw std::runtime_error("Core ML routing replay needs an existing package");
+            prepare(package,fs::absolute(config.model),sha,config.ane==AneMode::encoder_only);
         } catch (const std::exception& e) {
             package.status="unavailable";
             package.error=e.what();
         }
     }
     if (!package.ready()) {
-        std::cerr<<"FlashASR: "<<(package.error.empty() ? "preparing Core ML encoder" : package.error)
+        std::cerr<<"PaceTranscribe: "<<(package.error.empty() ? "preparing Core ML encoder" : package.error)
                  <<", using Metal for this transcription";
         if (!package.log.empty()) std::cerr<<" (log: "<<package.log<<")";
         std::cerr<<'\n';

@@ -36,7 +36,7 @@ Result native(const Device& d,const Pipelines& p,Buffer w,const std::vector<floa
     double error=0;
     const auto* actual=static_cast<const float*>(out.contents());
     for (size_t i=0;i<indices.size();++i) {
-        if (!std::isfinite(actual[indices[i]])) throw std::runtime_error("nonfinite FlashASR matrix output");
+        if (!std::isfinite(actual[indices[i]])) throw std::runtime_error("nonfinite PaceTranscribe matrix output");
         error=std::max(error,std::abs(double(actual[indices[i]])-gold[i]));
     }
     return {ms,error};
@@ -556,8 +556,8 @@ int main(int argc,char** argv) {
                                  <<r.error<<','<<indices.size()<<std::endl;
                     };
                     const bool wide=tensor_name=="dec.blk.0.ffn_down.weight";
-                    print("flashasr_gpu",native(d,pipes,weight,input,m,k,n,format,gold,indices));
-                    if (few_row) print("flashasr_decode_specialized",native(d,pipes,weight,input,m,k,n,format,gold,indices,true,wide));
+                    print("pacetranscribe_gpu",native(d,pipes,weight,input,m,k,n,format,gold,indices));
+                    if (few_row) print("pacetranscribe_decode_specialized",native(d,pipes,weight,input,m,k,n,format,gold,indices,true,wide));
                     print("ggml_sync_default",reference(backend.get(),weight,input,m,k,n,type,false,gold,indices));
                     print("ggml_sync_f32",reference(backend.get(),weight,input,m,k,n,type,true,gold,indices));
                     if (half_gate) {

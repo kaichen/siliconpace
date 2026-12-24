@@ -1,4 +1,5 @@
 #pragma once
+#include "app_paths.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,9 +24,9 @@ public:
     explicit AneProfileStore(std::string_view key,std::filesystem::path dir={}) {
         if (key.empty() || key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_")!=key.npos) return;
         if (dir.empty()) {
-            if (auto override_dir=std::getenv("FLASHASR_ANE_PROFILE_DIR")) dir=override_dir;
+            if (auto override_dir=app_env("ANE_PROFILE_DIR")) dir=override_dir;
             else if (auto home=std::getenv("HOME");home && *home)
-                dir=std::filesystem::path(home)/".cache/flashasr/ane";
+                dir=app_cache(home)/"ane";
         }
         if (dir.empty()) return;
         char model[128]{},chip[128]{};

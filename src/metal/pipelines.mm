@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "pipelines.hpp"
 #include "bench/counters.hpp"
 #include "shaders.hpp"
@@ -16,11 +17,11 @@ std::string explanation(NSError* err) {
     return text ? text : "unknown Metal error";
 }
 std::string_view experiment(const char* name) {
-    const auto* value=std::getenv(name);
+    const auto* value=app_env(name);
     return value ? value : "";
 }
 std::string_view projection_layout() {
-    static const auto value=experiment("FLASHASR_FULL_PROJECTION");
+    static const auto value=experiment("FULL_PROJECTION");
     return value;
 }
 std::string_view projection_variant() {
@@ -32,13 +33,13 @@ std::string_view projection_variant() {
     return "enc_mm_";
 }
 std::string_view gate_variant() {
-    static const auto variant=experiment("FLASHASR_FULL_GATE");
+    static const auto variant=experiment("FULL_GATE");
     if (variant=="32") return "enc_m1_gate32_";
     if (variant=="64") return "enc_m1_gate64_";
     return "enc_gate2_";
 }
 std::string_view down_variant() {
-    static const auto variant=experiment("FLASHASR_FULL_DOWN");
+    static const auto variant=experiment("FULL_DOWN");
     return variant=="db" ? "enc_m1_down_" : "enc_down_";
 }
 #define ENCODER_NAMES(F) "encoder32_" #F, "encoder64_" #F, "encoder_half_" #F, "encoder_gate32_" #F, "encoder_gate64_" #F, \
@@ -67,23 +68,23 @@ constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_
 #undef ENCODER_NAMES
 }
 bool full_mma_attention(bool production) {
-    static const auto route=experiment("FLASHASR_FULL_ATTN");
+    static const auto route=experiment("FULL_ATTN");
     return route=="mma" || full_packed_attention(production);
 }
 bool full_packed_attention(bool production) {
-    static const auto route=experiment("FLASHASR_FULL_ATTN");
+    static const auto route=experiment("FULL_ATTN");
     return route=="packed" || (route.empty() && production);
 }
 uint32_t full_cross_splits(bool production) {
-    static const auto value=experiment("FLASHASR_FULL_CROSS_SPLIT");
+    static const auto value=experiment("FULL_CROSS_SPLIT");
     return value=="4" ? 4 : value=="2" || value=="exact2" || (value.empty() && production) ? 2 : 1;
 }
 bool full_cross_exact() {
-    static const bool exact=experiment("FLASHASR_FULL_CROSS_SPLIT")=="exact2";
+    static const bool exact=experiment("FULL_CROSS_SPLIT")=="exact2";
     return exact;
 }
 bool full_paired_self(bool production) {
-    static const auto route=experiment("FLASHASR_FULL_SELF");
+    static const auto route=experiment("FULL_SELF");
     return route=="paired" || (route.empty() && production);
 }
 Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohere* model,uint32_t nano_slots,
@@ -92,7 +93,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
     if (full_model_) {
         const auto type=model->encoder.front().ff1.gate.tensor->type;
         full_production_=throughput && (type==WeightType::q8_0 || type==WeightType::q4_0 || type==WeightType::q3_k);
-        const auto route=experiment("FLASHASR_FULL_DECODE");
+        const auto route=experiment("FULL_DECODE");
         if (route=="mma-split" || (route.empty() && full_production_ && type==WeightType::q8_0))
             full_decode_=FullDecodeRoute::split;
         else if (route=="mma-head8" || (route.empty() && full_production_ && type==WeightType::q3_k))
@@ -101,7 +102,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         else if (route=="mma-tail") full_decode_=FullDecodeRoute::tail;
     }
     @autoreleasepool {
-    if (cache.empty()) cache=std::filesystem::path(NSHomeDirectory().UTF8String)/".cache/flashasr";
+    if (cache.empty()) cache=app_cache(NSHomeDirectory().UTF8String);
     std::error_code ec;
     std::filesystem::create_directories(cache,ec);
     const auto version=NSProcessInfo.processInfo.operatingSystemVersion;

@@ -14,7 +14,7 @@ model = root / "models/cohere-transcribe-2-nano-q8_0.gguf"
 audio = root / "data/zh_2m.wav"
 if not all(path.is_file() for path in (model, audio)):
     sys.exit(77)
-with tempfile.TemporaryDirectory(prefix="flashasr-export-") as path:
+with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
     dirs = [Path(path) / value for value in ("on", "off")]
     with wave.open(str(audio), "rb") as wav:
         params, data = wav.getparams(), wav.readframes(32000)
@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory(prefix="flashasr-export-") as path:
             args.append("--verify-hash")
         subprocess.run(args, check=True)
         manifest = json.loads((dest / "run.json").read_text())
+        assert manifest["engine"] == "PaceTranscribe"
         kernels = manifest["counters"]["kernels"]
         token_bytes = (dest / "token_ids.u32le").read_bytes()
         assert len(token_bytes) == 4 * manifest["emitted_tokens"]

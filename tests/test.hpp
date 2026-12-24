@@ -18,7 +18,7 @@ inline void near(float a,float b,float tolerance) {
 struct Temp {
     std::filesystem::path dir;
     Temp() {
-        std::string pattern=(std::filesystem::temp_directory_path()/"flashasr-test.XXXXXX").string();
+        std::string pattern=(std::filesystem::temp_directory_path()/"pacetranscribe-test.XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("mkdtemp");
         dir=pattern;
     }

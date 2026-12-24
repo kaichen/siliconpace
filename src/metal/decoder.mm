@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "decoder.hpp"
 #include "bench/counters.hpp"
 #include <algorithm>
@@ -9,7 +10,7 @@
 namespace flash {
 Decoder::Decoder(const Device& d,const Pipelines& p,const Cohere& m,const Weights& w,bool materialize_logits,KvMode mode)
     : device_(d),pipes_(p),m_(m),w_(w),materialize_logits_(materialize_logits),mode_(mode) {
-    if (m.d==1280) if (const auto* path=std::getenv("FLASHASR_FULL_DECODE_TRACE");path && *path) {
+    if (m.d==1280) if (const auto* path=app_env("FULL_DECODE_TRACE");path && *path) {
         decision_trace_.open(path);
         if (!decision_trace_) throw std::runtime_error("cannot open Full decoder decision trace");
     }

@@ -6,7 +6,7 @@ import sys
 
 root, output, *files = map(Path, sys.argv[1:])
 sources = "".join(
-    f'    {{"{path}", R"FLASHASR({(root / path).read_text()})FLASHASR"}},\n'
+    f'    {{"{path}", R"COREML({(root / path).read_text()})COREML"}},\n'
     for path in sorted(files)
 )
 revision = hashlib.sha256(sources.encode()).hexdigest()[:16]

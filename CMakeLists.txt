@@ -1,8 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
-set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "FlashASR target architecture")
-project(FlashASR LANGUAGES CXX OBJCXX)
+set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "SiliconPace target architecture")
+project(SiliconPace
+    DESCRIPTION "On-device AI tools for Apple silicon"
+    HOMEPAGE_URL "https://github.com/kaichen/siliconpace"
+    LANGUAGES CXX OBJCXX)
 if(NOT APPLE OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
-    message(FATAL_ERROR "FlashASR requires arm64 macOS")
+    message(FATAL_ERROR "SiliconPace requires arm64 macOS")
 endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -33,19 +36,19 @@ add_custom_command(OUTPUT "${COREML_HEADER}"
     DEPENDS ${COREML_FILES} cmake/embed-coreml.py
     VERBATIM)
 
-add_library(flashasr_core STATIC
+add_library(siliconpace_core STATIC
     src/model/gguf.cpp src/model/cohere.cpp src/model/tokenizer.cpp
     src/audio/pcm.mm src/audio/chunker.cpp src/audio/mel.mm
     src/metal/device.mm src/metal/pipelines.mm src/metal/arena.mm
     src/metal/encoder.mm src/metal/decoder.mm src/ane/encoder.mm src/ane/package.mm
     src/output/writers.cpp src/bench/counters.mm src/engine.mm "${EMBEDDED}" "${COREML_HEADER}")
-target_compile_definitions(flashasr_core PRIVATE ACCELERATE_NEW_LAPACK)
-target_include_directories(flashasr_core PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_compile_options(flashasr_core PUBLIC $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+target_compile_definitions(siliconpace_core PRIVATE ACCELERATE_NEW_LAPACK)
+target_include_directories(siliconpace_core PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_compile_options(siliconpace_core PUBLIC $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
     PRIVATE -Wall -Wextra -ffp-contract=off $<$<CONFIG:Release>:-O3>)
-target_link_libraries(flashasr_core PUBLIC ${FOUNDATION} ${METAL} ${ACCELERATE} ${COREML})
-add_executable(flashasr src/main.cpp)
-target_link_libraries(flashasr PRIVATE flashasr_core)
+target_link_libraries(siliconpace_core PUBLIC ${FOUNDATION} ${METAL} ${ACCELERATE} ${COREML})
+add_executable(pacetranscribe apps/pacetranscribe/main.cpp)
+target_link_libraries(pacetranscribe PRIVATE siliconpace_core)
 
 include(CTest)
 if(BUILD_TESTING)

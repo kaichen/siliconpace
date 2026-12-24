@@ -1,4 +1,4 @@
-# Cohere Transcribe 2 Full 的 ANE 自适应调度
+# PaceTranscribe 的 ANE 自适应调度
 
 在 Apple Silicon Mac 上加速长音频转录时，用 `--profile throughput --ane-adaptive` 启用。未启用 ANE 时默认使用 Metal。
 
@@ -8,8 +8,8 @@
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target flashasr
-python3 scripts/with_gpu_lock.py -- build/flashasr transcribe \
+cmake --build build --target pacetranscribe
+python3 scripts/with_gpu_lock.py -- build/pacetranscribe transcribe \
   --model models/cohere-transcribe-2-q8_0.gguf \
   --input data/zh_75m.wav -l zh --transcript-mode verbatim --align none \
   --profile throughput --ane-adaptive \
@@ -20,7 +20,9 @@ CLI 默认使用 2 个 Core ML 请求、10 段 Metal 编码、64 个解码槽及
 
 ## 首次使用和本地缓存
 
-启用 ANE 时，程序先采用 `--ane-model-dir` 明确指定的目录。未指定时，会复用 `build/coreml` 下匹配该 GGUF 的已有包，包括原有的 `full-ane-v2-s6-w8-ch`。手工目录只读。没有匹配包时，程序查找或生成 `~/.cache/flashasr/coreml/<导出版本>/<GGUF SHA-256>/`。相同内容改名后仍可复用。不同权重、导出逻辑或锁定依赖使用独立目录。
+全新安装使用 `~/.cache/siliconpace/pacetranscribe/`。升级时，若只有旧目录 `~/.cache/flashasr/`，程序继续使用它。改名前生成的兼容 Core ML 包可直接复用。环境变量优先读取 `PACETRANSCRIBE_*`，未设置时读取对应的 `FLASHASR_*`。
+
+启用 ANE 时，程序先采用 `--ane-model-dir` 明确指定的目录。未指定时，会复用 `build/coreml` 下匹配该 GGUF 的已有包，包括原有的 `full-ane-v2-s6-w8-ch`。手工目录只读。没有匹配包时，程序查找或生成 `~/.cache/siliconpace/pacetranscribe/coreml/<导出版本>/<GGUF SHA-256>/`。相同内容改名后仍可复用。不同权重、导出逻辑或锁定依赖使用独立目录。
 
 | 使用方式 | 缓存缺失时的行为 |
 | --- | --- |
@@ -31,11 +33,11 @@ CLI 默认使用 2 个 Core ML 请求、10 段 Metal 编码、64 个解码槽及
 
 后台进程只读取模型，导出不需要音频。CLI 自带导出脚本和依赖锁文件，按导出版本写入缓存下的 `exporter/`。首次通过 `uv run --frozen` 准备 Python 3.12 环境和依赖，缺少本地依赖时可能需要网络。编译使用 `xcrun coremlcompiler`。同一个缓存键只允许一个导出进程，转录命令退出后它会继续运行。正在进行的转录不切换后端。
 
-FlashASR 在最终缓存路径预加载 `.mlmodelc`，使 Core ML 完成首次专门化。加载成功后才原子发布清单，并清理中间 `.mlpackage`。后续命中直接加载编译包，无需 Python、uv 或源码目录。
+PaceTranscribe 在最终缓存路径预加载 `.mlmodelc`，使 Core ML 完成首次专门化。加载成功后才原子发布清单，并清理中间 `.mlpackage`。后续命中直接加载编译包，无需 Python、uv 或源码目录。
 
 查看 `run.json` 中的 `coreml_encoder`。启动时的 `package_status` 为 `preparing` 表示本次先用 Metal，日志路径在 `package_log`。后续 `hit` 表示复用本机缓存，`built` 表示前台等待后就绪，`explicit` 和 `prebuilt` 分别表示手工指定与自动找到的已有包。`unavailable` 时检查 `coreml_failure` 和日志。实际有多少段在 Core ML 上处理以 `coreml_jobs` 为准。
 
-`FLASHASR_ANE_CACHE_DIR` 可指定独立缓存根目录，并跳过对 `build/coreml` 的查找。设为空字符串可关闭自动缓存。显式模型目录始终优先。清单不匹配、文件缺失或截断会触发重新生成。路由回放不会触发导出。Nano 和 Full Q4_K 尚无匹配的自动导出路径。
+`PACETRANSCRIBE_ANE_CACHE_DIR` 可指定独立缓存根目录，并跳过对 `build/coreml` 的查找。设为空字符串可关闭自动缓存。显式模型目录始终优先。清单不匹配、文件缺失或截断会触发重新生成。路由回放不会触发导出。Nano 和 Full Q4_K 尚无匹配的自动导出路径。
 
 ### 首次准备耗时
 
@@ -69,9 +71,9 @@ GPU 侧 = 剩余解码时间 + k × 每段 Metal 编码时间
 
 ### 本机画像与可观测性
 
-成功发布输出、已有充分计时且没有回退后，进程在 `~/.cache/flashasr/ane/` 原子更新本机画像。键区分 Mac 型号与芯片、GGUF、Metal 着色器版本、调度策略版本、Core ML 清单、提示词、并发数、批次和解码设置。每份记录 80 字节，只含 8 个统计值、版本和校验值。下一次转录将它们作为起点，继续用当前测量修正。缓存缺失、损坏或不可写时仍可转录。
+成功发布输出、已有充分计时且没有回退后，进程在 `~/.cache/siliconpace/pacetranscribe/ane/` 原子更新本机画像。键区分 Mac 型号与芯片、GGUF、Metal 着色器版本、调度策略版本、Core ML 清单、提示词、并发数、批次和解码设置。每份记录 80 字节，只含 8 个统计值、版本和校验值。下一次转录将它们作为起点，继续用当前测量修正。缓存缺失、损坏或不可写时仍可转录。
 
-`FLASHASR_ANE_PROFILE_DIR` 可指定独立目录。设为空字符串可禁用跨进程缓存。路由回放不读写画像。
+`PACETRANSCRIBE_ANE_PROFILE_DIR` 可指定独立目录。设为空字符串可禁用跨进程缓存。路由回放不读写画像。
 
 普通运行在 `run.json` 的 `ane_pacing` 中记录 `profile_loaded`、`learned`、`samples`、`wait_ms` 和可用的功率采样数。加 `--bench` 可额外查看 `forecasts` 的预计收益、两端剩余时间和实际领取量。实测平均交付间隔等于 `coreml_encoder.service_span_ms / coreml_encoder.coreml_jobs`。
 

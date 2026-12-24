@@ -59,7 +59,7 @@ wheels = [
 ]
 
 [[package]]
-name = "flashasr-coreml"
+name = "pacetranscribe-coreml"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

@@ -8,7 +8,8 @@
 using flash::RunConfig;
 namespace {
 void usage(std::ostream& out) {
-    out<<"flashasr transcribe --model FILE --input FILE --output-dir DIR [options]\n"
+    out<<"PaceTranscribe · SiliconPace\n"
+       <<"pacetranscribe transcribe --model FILE --input FILE --output-dir DIR [options]\n"
        <<"  -l, --language CODE|auto  --transcript-mode MODE  --source-url URL\n"
        <<"  --profile compact|throughput  --enc-batch N  --dec-batch N  --k-step 1..16\n"
        <<"  --nano-arena b4|b8  (Nano models, compact profile)\n"
@@ -104,7 +105,7 @@ int main(int argc,char** argv) {
         flash::transcribe(c);
         return 0;
     } catch (const std::exception& e) {
-        std::cerr<<"flashasr: "<<e.what()<<'\n';
+        std::cerr<<"pacetranscribe: "<<e.what()<<'\n';
         return 1;
     }
 }

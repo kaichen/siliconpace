@@ -1,6 +1,6 @@
 function(flash_test name source)
     add_executable(${name} ${source})
-    target_link_libraries(${name} PRIVATE flashasr_core)
+    target_link_libraries(${name} PRIVATE siliconpace_core)
     target_compile_definitions(${name} PRIVATE FLASH_ROOT="${PROJECT_SOURCE_DIR}")
     add_test(NAME ${name} COMMAND ${name} ${ARGN})
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
@@ -16,9 +16,9 @@ flash_test(ane_profile ane_profile.cpp)
 flash_test(ane_package ane_package.cpp)
 add_test(NAME ane_cache_publish COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/ane_cache_publish.py")
 add_executable(ane_encoder_check ane_encoder_check.mm)
-target_link_libraries(ane_encoder_check PRIVATE flashasr_core)
+target_link_libraries(ane_encoder_check PRIVATE siliconpace_core)
 add_test(NAME export_cli COMMAND Python3::Interpreter
-    "${CMAKE_CURRENT_SOURCE_DIR}/export_cli.py" $<TARGET_FILE:flashasr> "${PROJECT_SOURCE_DIR}")
+    "${CMAKE_CURRENT_SOURCE_DIR}/export_cli.py" $<TARGET_FILE:pacetranscribe> "${PROJECT_SOURCE_DIR}")
 set_tests_properties(export_cli PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 set_tests_properties(metal_numerics PROPERTIES RUN_SERIAL TRUE)
 
@@ -43,7 +43,7 @@ if(EXISTS "${REF}/build/ggml/src/libggml.dylib")
     target_include_directories(metal_numerics PRIVATE "${REF}/ggml/include")
     target_compile_definitions(metal_numerics PRIVATE FLASH_HAS_GGML_ORACLE=1)
     add_executable(bench_kernels bench_kernels.mm)
-    target_link_libraries(bench_kernels PRIVATE flashasr_core
+    target_link_libraries(bench_kernels PRIVATE siliconpace_core
         "${REF}/build/ggml/src/libggml.dylib" "${REF}/build/ggml/src/libggml-base.dylib")
     target_include_directories(bench_kernels PRIVATE "${REF}/ggml/include")
 endif()

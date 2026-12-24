@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "engine.hpp"
 #include "ane/encoder.hpp"
 #include "ane/package.hpp"
@@ -79,7 +80,7 @@ void transcribe(const RunConfig& c) {
         const auto hash_start=Clock::now();
         const auto model_hash=sha256_file(c.model,c.verify_hash);
         const auto hash_ms=milliseconds(hash_start);
-        const auto* replay_path=std::getenv("FLASHASR_ANE_REPLAY_ROUTE");
+        const auto* replay_path=app_env("ANE_REPLAY_ROUTE");
         const auto package=mixed ? resolve_ane_package(c,model_hash.value,type,replay_path && *replay_path) : AnePackage{};
         // Overlap Core ML loading with Metal setup once the model digest is available.
         ScheduleWindow coreml_load_window;
@@ -150,7 +151,7 @@ void transcribe(const RunConfig& c) {
             ++groups;
         }
         const size_t qkv_groups=model.encoder.size()+model.decoder.size();
-        std::cerr<<"FlashASR "<<model_name<<", "<<device.name()<<", profile "<<c.profile
+        std::cerr<<"PaceTranscribe "<<model_name<<", "<<device.name()<<", profile "<<c.profile
                  <<", fused QKV "<<fused_qkv<<'/'<<qkv_groups<<", fused FFN "<<fused_ffn<<'/'<<groups
                  <<", greedy Metal, FP32 accumulators, "<<(bounded ? kv_mode==KvMode::b4 ? "B4 Q8/F16 KV" : "B8 Q4/Q8 KV" : "F32/F16 KV")<<'\n';
         uint32_t largest_batch=0, largest_enc_batch=0;
@@ -204,7 +205,7 @@ void transcribe(const RunConfig& c) {
                     pacing.seed(profile_store->load());
                 }
             }
-            const auto* trace_path=std::getenv("FLASHASR_ANE_ROUTE_LOG");
+            const auto* trace_path=app_env("ANE_ROUTE_LOG");
             const bool trace=c.bench || (trace_path && *trace_path);
             EncoderQueue jobs(quota,true,c.ane_inflight,
                               {.metal_ms=type==WeightType::q3_k ? 360.0 : 305.0},!replay.empty(),pipes.pacing());
@@ -865,7 +866,7 @@ void transcribe(const RunConfig& c) {
             if (!key.starts_with("ctc.") && !key.starts_with("wb.")) formats.insert(type_name(tensor.type));
         std::ostringstream json;
         json.precision(10);
-        json<<"{\n  \"schema_version\":1,\"status\":\"complete\",\"engine\":\"FlashASR Phase 3\",\n  \"arguments\":[";
+        json<<"{\n  \"schema_version\":1,\"status\":\"complete\",\"engine\":\"PaceTranscribe\",\n  \"arguments\":[";
         for (size_t i=0;i<c.arguments.size();++i) json<<(i?",":"")<<json_string(c.arguments[i]);
         json<<"],\n  \"input\":"<<json_string(c.input.string())<<",\"source_url\":"<<json_string(c.source)
             <<",\"pcm_samples\":"<<samples<<",\"pcm_sha256\":"<<json_string(pcm_digest.finish())

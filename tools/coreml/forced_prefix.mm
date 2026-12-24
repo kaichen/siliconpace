@@ -1,3 +1,4 @@
+#include "app_paths.hpp"
 #include "ane/encoder.hpp"
 #include "audio/chunker.hpp"
 #include "audio/mel.hpp"
@@ -52,7 +53,7 @@ int main(int argc, char** argv) try {
         if (bench) {
             std::cout << "{\"load_ms\":" << ane.load_ms()
                       << ",\"load_footprint_delta\":" << ane.load_footprint_delta() << "}" << std::endl;
-            const auto* gate = std::getenv("FLASHASR_PHASE5_TRACE_GATE");
+            const auto* gate = app_env("PHASE5_TRACE_GATE");
             size_t i = 0;
             while (const auto chunk = chunker.next()) {
                 const auto frames = uint32_t(chunk->samples.size() / model.hop);

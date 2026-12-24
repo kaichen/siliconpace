@@ -422,7 +422,7 @@ def main():
     digest = file_sha256(args.model)
     with args.model.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
         model = export(Weights(data), args)
-    model.short_description = "FlashASR Cohere Transcribe 2 Full encoder, m3500"
+    model.short_description = "PaceTranscribe Cohere Transcribe 2 Full encoder, m3500"
     model.save(str(package))
     export_s = perf_counter() - start
     manifest = {
