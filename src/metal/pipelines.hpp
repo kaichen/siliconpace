@@ -1,0 +1,84 @@
+#pragma once
+#include "ane/pacing.hpp"
+#include "device.hpp"
+#include "abi.h"
+#include <initializer_list>
+#include <string>
+#include <unordered_map>
+
+namespace flash {
+enum class FullDecodeRoute {control,mma,split,tail,head8};
+class Pipelines {
+public:
+    Pipelines(const Device& device,std::filesystem::path cache,const Cohere* model=nullptr,
+              uint32_t nano_slots=0,bool diagnostic_logits=false,bool throughput=false,AnePacing* pacing=nullptr);
+    id<MTLComputePipelineState> get(std::string_view name) const;
+    static std::string_view revision();
+    unsigned hits() const { return hits_; }
+    bool full_model() const {return full_model_;}
+    bool full_production() const {return full_production_;}
+    FullDecodeRoute full_decode() const {return full_decode_;}
+    AnePacing* pacing() const {return pacing_;}
+private:
+    std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
+    unsigned hits_=0;
+    bool full_model_=false;
+    bool full_production_=false;
+    FullDecodeRoute full_decode_=FullDecodeRoute::control;
+    AnePacing* pacing_;
+};
+class Commands {
+public:
+    Commands(const Device& device,const Pipelines& pipes,std::string_view diagnostic_window={});
+    void groups(std::string_view kernel,std::initializer_list<Buffer> bufs,
+                MTLSize grid,NSUInteger threads,const void* params=nullptr,size_t bytes=0);
+    void threads(std::string_view kernel,std::initializer_list<Buffer> bufs,
+                 size_t count,const Dispatch* p=nullptr);
+    void commit();
+    double wait() const;
+    double finish(AnePacing::Stage stage=AnePacing::Stage::cross);
+    bool adaptive() const {return pipes_.pacing()!=nullptr;}
+    bool full_model() const {return pipes_.full_model();}
+    FullDecodeRoute full_decode() const {return pipes_.full_decode();}
+private:
+    void begin();
+    void select_family(std::string_view name);
+    void commit_family();
+    struct FamilyBatch {
+        std::string name;
+        uint64_t dispatches;
+        __strong id<MTLCommandBuffer> buffer;
+    };
+    const Device& device_;
+    const Pipelines& pipes_;
+    std::string window_,family_;
+    uint64_t family_dispatches_=0;
+    std::vector<FamilyBatch> diagnostic_batches_;
+    __strong id<MTLCommandBuffer> cmd_;
+    __strong dispatch_semaphore_t done_;
+    __strong id<MTLComputeCommandEncoder> compute_;
+};
+std::string projection_name(std::string_view prefix,WeightType type);
+bool full_mma_attention(bool production);
+bool full_packed_attention(bool production);
+uint32_t full_cross_splits(bool production);
+bool full_cross_exact();
+bool full_paired_self(bool production);
+void qkv_project(Commands& cmd,const Weights& w,Buffer input,Matrix wq,Matrix wk,Matrix wv,
+                 Buffer q,Buffer k,Buffer v,uint32_t rows,bool fast_decode=false);
+void dense(Commands& cmd,Buffer x,Buffer w,Buffer bias,Buffer residual,Buffer y,
+           uint32_t rows,uint32_t in,uint32_t out,WeightType type,uint32_t flags=0,float scale=1,bool batch=false,
+           uint32_t output_freq=0,bool fast_decode=false);
+void linear(Commands& cmd,const Weights& weights,Buffer x,Matrix matrix,Buffer y,uint32_t rows,
+            const Tensor* bias=nullptr,Buffer residual={},float scale=1,size_t bias_first=0,bool batch=false,bool wide=false,
+            bool fast_decode=false);
+void rms(Commands& cmd,Buffer x,Buffer gamma,Buffer y,uint32_t rows,uint32_t width,float eps);
+void rope(Commands& cmd,Buffer x,Buffer gamma,Buffer state,uint32_t rows,uint32_t heads,
+          uint32_t width,float eps,float theta,uint32_t position_mode);
+void pack_swiglu(Commands& cmd,Buffer input,Buffer packed,Buffer scales,uint32_t rows,uint32_t width);
+void dense_scaled_swiglu(Commands& cmd,Buffer packed,Buffer scales,Buffer weights,Buffer bias,Buffer residual,
+                         Buffer output,uint32_t rows,uint32_t in,uint32_t out,WeightType type,uint32_t flags,float scale);
+void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
+                  Buffer x,Buffer h,Buffer gate,Buffer up,uint32_t rows,uint32_t width,float eps,float scale,bool batch=false,
+                  Buffer packed={},Buffer row_scales={},Buffer tile_max={},bool fast_decode=false);
+}

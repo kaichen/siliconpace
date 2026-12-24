@@ -1,0 +1,57 @@
+"""Verify the actual CLI's atomic sidecar path and sample clock."""
+import json
+import hashlib
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+
+binary, root = map(Path, sys.argv[1:])
+model = root / "models/cohere-transcribe-2-nano-q8_0.gguf"
+audio = root / "data/zh_2m.wav"
+if not all(path.is_file() for path in (model, audio)):
+    sys.exit(77)
+with tempfile.TemporaryDirectory(prefix="flashasr-export-") as path:
+    dirs = [Path(path) / value for value in ("on", "off")]
+    with wave.open(str(audio), "rb") as wav:
+        params, data = wav.getparams(), wav.readframes(32000)
+    clip = Path(path) / "input.wav"
+    with wave.open(str(clip), "wb") as wav:
+        wav.setparams(params)
+        wav.writeframes(data)
+    for dest in dirs:
+        args = [str(binary), "transcribe", "--model", str(model), "--input", str(clip),
+                "-l", "zh", "--output-dir", str(dest), "--bench"]
+        args.append("--segments" if dest.name == "on" else "--no-segments")
+        if dest.name == "on":
+            args.append("--verify-hash")
+        subprocess.run(args, check=True)
+        manifest = json.loads((dest / "run.json").read_text())
+        kernels = manifest["counters"]["kernels"]
+        token_bytes = (dest / "token_ids.u32le").read_bytes()
+        assert len(token_bytes) == 4 * manifest["emitted_tokens"]
+        assert hashlib.sha256(token_bytes).hexdigest() == manifest["token_ids_u32le_sha256"]
+        assert "decode_qkv_q8_0" in kernels
+        assert all(re.fullmatch(r"[a-z0-9_]+", name) for name in kernels)
+        assert manifest["digest_cache_hits"] == dict.fromkeys(("model", "engine"), dest.name == "off")
+    transcript = (dirs[0] / "transcript.txt").read_bytes()
+    assert transcript == (dirs[1] / "transcript.txt").read_bytes()
+    assert not (dirs[1] / "segments.jsonl").exists()
+    spans = dirs[0] / "segments.jsonl"
+    assert "".join(json.loads(line)["text"] for line in spans.read_text().splitlines()).encode()+b"\n" == transcript
+    subprocess.run([sys.executable, str(root / "scripts/eval_wer_cer.py"), "--segments",
+                    str(spans), "--wav", str(clip)], check=True)
+    if shutil.which("ffmpeg"):
+        flac = Path(path) / "input.flac"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip), str(flac)], check=True)
+        converted = Path(path) / "converted"
+        subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(flac),
+                        "-l", "zh", "--output-dir", str(converted)], check=True)
+        manifest = json.loads((converted / "run.json").read_text())
+        original = json.loads((dirs[0] / "run.json").read_text())
+        assert manifest["ffmpeg_used"] and manifest["ffmpeg_version"].startswith("ffmpeg version")
+        assert manifest["pcm_sha256"] == original["pcm_sha256"]
+        assert (converted / "transcript.txt").read_bytes() == transcript

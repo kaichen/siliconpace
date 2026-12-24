@@ -1,0 +1,421 @@
+#include "decoder.hpp"
+#include "bench/counters.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+namespace flash {
+Decoder::Decoder(const Device& d,const Pipelines& p,const Cohere& m,const Weights& w,bool materialize_logits,KvMode mode)
+    : device_(d),pipes_(p),m_(m),w_(w),materialize_logits_(materialize_logits),mode_(mode) {
+    if (m.d==1280) if (const auto* path=std::getenv("FLASHASR_FULL_DECODE_TRACE");path && *path) {
+        decision_trace_.open(path);
+        if (!decision_trace_) throw std::runtime_error("cannot open Full decoder decision trace");
+    }
+}
+size_t Decoder::cross_bytes(uint32_t frames) const {
+    const size_t row=mode_==KvMode::f32 ? m_.e*4 : m_.e/32*(mode_==KvMode::b4 ? 34 : 18);
+    return 2*m_.decoder.size()*frames*row;
+}
+CrossCache::Layer Decoder::cross_layer(const Arena& arena,const CrossCache& cache,size_t layer) const {
+    if (mode_==KvMode::f32) return cache.layers.at(layer);
+    const auto memory=arena.lease(cache.lease);
+    const auto side=cross_bytes(cache.frames)/(2*m_.decoder.size());
+    return {memory.sub(2*layer*side,side),memory.sub((2*layer+1)*side,side)};
+}
+CrossCache Decoder::allocate_cross(Arena& arena,uint32_t frames) const {
+    CrossCache cache{.layers={},.frames=frames};
+    if (mode_!=KvMode::f32) {
+        cache.lease=arena.acquire(cross_bytes(frames),ArenaUse::cross_kv);
+        return cache;
+    }
+    for (size_t i=0;i<m_.decoder.size();++i)
+        cache.layers.push_back({arena.floats(size_t(frames)*m_.e),arena.floats(size_t(frames)*m_.e)});
+    return cache;
+}
+double Decoder::prepare_bounded(Arena& arena,Buffer encoded,std::span<const Seq> sequences,
+                                std::span<const CrossCache> caches) const {
+    constexpr uint32_t Panel=64;
+    const auto mark=arena.mark();
+    arena.category(ArenaUse::cross_setup);
+    const auto bridge=arena.floats(Panel*m_.e),key=arena.floats(Panel*m_.e),value=arena.floats(Panel*m_.e);
+    const auto kernel=mode_==KvMode::b4 ? "cross_pack_kv_q8" : "cross_pack_kv_q4";
+    const size_t packed_row=m_.e/32*(mode_==KvMode::b4 ? 34 : 18);
+    Commands cmd(device_,pipes_);
+    Dispatch p{};
+    p.head_dim=m_.a;p.epsilon=m_.dec_eps;
+    for (size_t i=0;i<sequences.size();++i) {
+        const auto seq=sequences[i];
+        const auto& cache=caches[i];
+        if (cache.frames!=seq.length) throw std::runtime_error("cross cache length differs from source sequence");
+        for (uint32_t at=0;at<seq.length;at+=Panel) {
+            const uint32_t rows=std::min(Panel,seq.length-at);
+            auto input=encoded.sub(size_t(seq.offset+at)*m_.d*4,size_t(rows)*m_.d*4);
+            linear(cmd,w_,input,m_.bridge,bridge,rows);
+            for (size_t layer=0;layer<m_.decoder.size();++layer) {
+                const auto& l=m_.decoder[layer];
+                linear(cmd,w_,bridge,l.ck,key,rows);linear(cmd,w_,bridge,l.cv,value,rows);
+                const auto [k,v]=cross_layer(arena,cache,layer);
+                const size_t offset=at*packed_row,size=rows*packed_row;
+                cmd.groups(kernel,{key,value,w_.bind(l.ck_norm),k.sub(offset,size),v.sub(offset,size)},
+                           MTLSizeMake(rows*m_.q_heads,1,1),32,&p,sizeof(p));
+            }
+        }
+    }
+    const auto ms=cmd.finish();
+    arena.rewind(mark);
+    return ms;
+}
+double Decoder::prepare(Arena& arena,Buffer encoded,const CrossCache& cache) const {
+    Commands cmd(device_,pipes_);
+    auto bridge=arena.floats(size_t(cache.frames)*m_.e);
+    linear(cmd,w_,encoded,m_.bridge,bridge,cache.frames);
+    Dispatch p{};
+    p.epsilon=m_.dec_eps;p.head_dim=m_.a;
+    for (size_t i=0;i<m_.decoder.size();++i) {
+        const auto& l=m_.decoder[i];
+        const auto& [k,v]=cache.layers[i];
+        linear(cmd,w_,bridge,l.ck,k,cache.frames);linear(cmd,w_,bridge,l.cv,v,cache.frames);
+        cmd.groups("cross_pack",{k,v,w_.bind(l.ck_norm),k,v},MTLSizeMake(cache.frames*m_.q_heads,1,1),32,&p,sizeof(p));
+    }
+    return cmd.finish();
+}
+double Decoder::prepare_batch(Arena& scratch,Buffer encoded,std::span<CrossCache* const> caches,
+                              Buffer persistent) const {
+    const auto count=uint32_t(caches.size());
+    if (!count) return 0;
+    auto row_table=scratch.take(size_t(count)*sizeof(uint32_t));
+    auto targets=scratch.take(size_t(count)*sizeof(CacheSlot)*m_.decoder.size());
+    auto* starts=static_cast<uint32_t*>(row_table.contents());
+    auto* views=static_cast<CacheSlot*>(targets.contents());
+    uint32_t rows=0;
+    for (uint32_t slot=0;slot<count;++slot) {
+        starts[slot]=rows;
+        rows+=caches[slot]->frames;
+        for (size_t layer=0;layer<m_.decoder.size();++layer) {
+            const auto& cache=caches[slot]->layers[layer];
+            if (cache.k.object!=persistent.object || cache.v.object!=persistent.object)
+                throw std::runtime_error("cross KV must use the persistent slot pool");
+            views[layer*count+slot]={0,0,cache.k.offset,cache.v.offset,caches[slot]->frames,0};
+        }
+    }
+    auto bridge=scratch.floats(size_t(rows)*m_.e);
+    auto key=scratch.floats(size_t(rows)*m_.e),value=scratch.floats(size_t(rows)*m_.e);
+    Commands cmd(device_,pipes_);
+    linear(cmd,w_,encoded,m_.bridge,bridge,rows);
+    Dispatch p{};
+    p.rows=count;p.heads=m_.q_heads;p.head_dim=m_.a;p.epsilon=m_.dec_eps;
+    for (size_t layer=0;layer<m_.decoder.size();++layer) {
+        const auto& l=m_.decoder[layer];
+        linear(cmd,w_,bridge,l.ck,key,rows);
+        linear(cmd,w_,bridge,l.cv,value,rows);
+        auto view=targets.sub(layer*count*sizeof(CacheSlot),count*sizeof(CacheSlot));
+        cmd.groups("cross_scatter",{key,value,w_.bind(l.ck_norm),persistent,view,row_table},
+                   MTLSizeMake(rows*m_.q_heads,1,1),32,&p,sizeof(p));
+    }
+    return cmd.finish();
+}
+DecodeResult Decoder::run(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prompt,
+                          uint32_t k_step,uint32_t max_new_tokens) const {
+    auto results=run_batch(arena,{&cache,1},prompt,k_step,max_new_tokens);
+    return std::move(results.front());
+}
+std::vector<DecodeResult> Decoder::run_batch(Arena& arena,std::span<const CrossCache> cross,
+        std::span<const uint32_t> prompt,uint32_t k_step,uint32_t max_new_tokens) const {
+    std::vector<CrossCache> slots(cross.begin(),cross.end());
+    std::vector<DecodeResult> results(cross.size());
+    bool sent=false;
+    run_stream(arena,slots,prompt,k_step,max_new_tokens,
+               [&](std::span<const uint32_t> free) {
+                   if (sent) return size_t(0);
+                   sent=true;
+                   return free.size();
+               },
+               [&](uint32_t slot,DecodeResult result) {results[slot]=std::move(result);});
+    return results;
+}
+std::vector<float> Decoder::diagnostic_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const {
+    const auto mark=arena.mark();
+    std::vector<CrossCache> slots(mode_==KvMode::b4 ? 4 : mode_==KvMode::b8 ? 8 : 1);
+    slots.front()=cache;
+    std::vector<float> logits(m_.vocab);
+    run_stream(arena,slots,prefix,1,1,[](auto){return 1;},[](uint32_t,DecodeResult){},logits);
+    arena.rewind(mark);
+    return logits;
+}
+void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<const uint32_t> prompt,
+                         uint32_t k_step,uint32_t max_new_tokens,const Refill& refill,const Complete& complete,
+                         std::span<float> prefill_logits,const GpuWindow& observe_gpu) const {
+    const uint32_t context=std::min(m_.max_ctx,m_.max_length);
+    const uint32_t batch=uint32_t(cross.size());
+    if (!batch || batch>(pipes_.pacing() ? 64u : 32u) || prompt.empty() || prompt.size()>=context || k_step<1 || k_step>16)
+        throw std::runtime_error("invalid decoder slots, prompt or K-step");
+    const uint32_t pre=uint32_t(prompt.size());
+    const auto limit=max_new_tokens ? std::min(context-pre,max_new_tokens) : context-pre;
+    const bool bounded=mode_!=KvMode::f32;
+    const bool materialize=materialize_logits_ || !prefill_logits.empty();
+    if (bounded && (!arena.unified() || m_.a!=128 || m_.q_heads!=2*m_.kv_heads || (batch!=4 && batch!=8)))
+        throw std::runtime_error("paged KV requires the Nano B4 or B8 unified arena");
+    const auto self_bytes=size_t(pre+limit)*m_.kv*sizeof(uint16_t);
+    std::vector<std::vector<CrossCache::Layer>> self(batch);
+    if (!bounded) for (auto& slot:self)
+        for (size_t i=0;i<m_.decoder.size();++i) slot.push_back({arena.take(self_bytes),arena.take(self_bytes)});
+    const auto states=arena.take(size_t(batch)*sizeof(DecodeState));
+    const auto selection=arena.take(size_t(batch)*sizeof(uint32_t));
+    const size_t ids_bytes=size_t(limit)*sizeof(uint32_t);
+    const auto output=arena.take(ids_bytes*batch);
+    const auto initial_ids=arena.take(prompt.size_bytes());
+    const auto slot_table=arena.take(batch*m_.decoder.size()*sizeof(CacheSlot));
+    auto* entries=static_cast<CacheSlot*>(slot_table.contents());
+    auto* state=static_cast<DecodeState*>(states.contents());
+    const auto memory=arena.storage();
+    std::memcpy(initial_ids.contents(),prompt.data(),prompt.size_bytes());
+    const auto max_pages=(context+15)/16;
+    const size_t page_side=16*m_.kv*(mode_==KvMode::b4 ? 2 : 0)+
+                           (mode_==KvMode::b8 ? 16*m_.kv/32*34 : 0);
+    const size_t page_bytes=page_side*2*m_.decoder.size();
+    std::vector<std::vector<uint32_t>> pages(batch);
+    const auto page_table=bounded ? arena.take(size_t(batch)*max_pages*sizeof(uint64_t)) : w_.null();
+    auto* offsets=static_cast<uint64_t*>(page_table.contents());
+    auto refresh=[&](uint32_t slot,uint32_t end) {
+        if (bounded) {
+            while (pages[slot].size()<(end+15)/16)
+                pages[slot].push_back(arena.acquire(page_bytes,ArenaUse::self_kv));
+            for (size_t i=0;i<pages[slot].size();++i) offsets[slot*max_pages+i]=arena.lease(pages[slot][i]).offset;
+        }
+        for (size_t layer=0;layer<m_.decoder.size();++layer) {
+            const auto cache=cross_layer(arena,cross[slot],layer);
+            if (cache.k.object!=memory.object || cache.v.object!=memory.object)
+                throw std::runtime_error("cross cache does not share the decoder arena");
+            const size_t key=bounded ? 2*layer*page_side : self[slot][layer].k.offset;
+            const size_t value=bounded ? (2*layer+1)*page_side : self[slot][layer].v.offset;
+            entries[layer*batch+slot]={key,value,cache.k.offset,cache.v.offset,cross[slot].frames,slot*max_pages};
+        }
+    };
+    auto release_pages=[&](uint32_t slot) {
+        for (auto page:pages[slot]) arena.release(page);
+        pages[slot].clear();
+    };
+    const bool full=!bounded && m_.d==1280 && m_.a==128 && m_.q_heads==2*m_.kv_heads;
+    const bool production=batch>1 && pipes_.full_production();
+    const bool paired_self=full && full_paired_self(production) && !materialize;
+    const auto cross_splits=full && !materialize ? full_cross_splits(production) : 1;
+    const bool cross_exact=cross_splits==2 && full_cross_exact();
+    const uint32_t cross_partials=cross_exact ? 4 : cross_splits;
+    struct Work {Buffer x,h,q,k,v,gate,up,head,cross_partial;};
+    auto work_for=[&](uint32_t rows,uint32_t slots) {
+        arena.category(ArenaUse::decode);
+        return Work{arena.floats(size_t(rows)*m_.e),arena.floats(size_t(rows)*m_.e),arena.floats(size_t(rows)*m_.e),
+                    arena.floats(size_t(rows)*m_.kv),arena.floats(size_t(rows)*m_.kv),
+                    arena.floats(size_t(rows)*m_.u),arena.floats(size_t(rows)*m_.u),
+                    arena.take(size_t(slots)*(materialize ? m_.vocab*4 : (m_.vocab+31)/32*sizeof(HeadItem))),
+                    cross_splits>1 && rows==slots ? arena.floats(size_t(rows)*m_.q_heads*cross_partials*FullCrossPartialFloats) : Buffer{}};
+    };
+
+    auto step=[&](Commands& cmd,const Work& scratch,uint32_t slots,bool prefill) {
+        const auto& [x,h,q,k,v,gate,up,head_output,cross_partial]=scratch;
+        const uint32_t tokens=prefill ? pre : 1,rows=slots*tokens;
+        const bool fast_decode=!materialize && (bounded || (full && pipes_.full_decode()!=FullDecodeRoute::control && !prefill));
+        Dispatch p{};
+        p.rows=rows;p.type=uint32_t(m_.emb.tensor->type);p.in_width=m_.e;
+        p.weight_stride=row_bytes(m_.emb.tensor->type,m_.e);p.flags=prefill;p.origin=tokens;
+        cmd.threads("embed_slots",{initial_ids,w_.bind(m_.emb),states,selection,x},size_t(rows)*m_.e,&p);
+        auto project=[&](Buffer src,Matrix matrix,Buffer dst,Buffer residual={}) {
+            linear(cmd,w_,src,matrix,dst,rows,nullptr,residual,1,0,true,false,fast_decode);
+        };
+        for (size_t i=0;i<m_.decoder.size();++i) {
+            const auto& l=m_.decoder[i];
+            const auto descriptors=slot_table.sub(i*batch*sizeof(CacheSlot),batch*sizeof(CacheSlot));
+            rms(cmd,x,w_.bind(l.self_norm),h,rows,m_.e,m_.dec_eps);
+            qkv_project(cmd,w_,h,l.q,l.k,l.v,q,k,v,rows,fast_decode);
+            p.heads=m_.q_heads;p.kv_heads=m_.kv_heads;p.head_dim=m_.a;
+            p.epsilon=m_.dec_eps;p.theta=m_.dec_theta;p.scale=1.0f/std::sqrt(float(m_.a));
+            if (bounded) {
+                cmd.groups(mode_==KvMode::b4 ? "dec_rope_page_f16" : "dec_rope_page_q8",
+                           {q,k,v,w_.bind(l.q_norm),w_.bind(l.k_norm),memory,descriptors,states,selection,page_table},
+                           MTLSizeMake(m_.q_heads+m_.kv_heads,rows,1),32,&p,sizeof(p));
+                cmd.groups(mode_==KvMode::b4 ? "dec_attn_self_f16" : "dec_attn_self_q8",
+                           {q,memory,descriptors,states,h,selection,page_table},MTLSizeMake(m_.kv_heads,rows,1),128,&p,sizeof(p));
+            } else {
+                cmd.groups("decode_qk_rope_append",{q,k,v,w_.bind(l.q_norm),w_.bind(l.k_norm),memory,descriptors,states,selection},
+                           MTLSizeMake(m_.q_heads+m_.kv_heads,rows,1),32,&p,sizeof(p));
+                cmd.groups(paired_self?"decode_self_pair":"decode_self_gqa",{q,memory,descriptors,states,h,selection},
+                           MTLSizeMake(paired_self?m_.kv_heads:m_.q_heads,rows,1),128,&p,sizeof(p));
+            }
+            project(h,l.out,x,x);
+            rms(cmd,x,w_.bind(l.cross_norm),h,rows,m_.e,m_.dec_eps);
+            project(h,l.cq,q);
+            rms(cmd,q,w_.bind(l.cq_norm),q,rows*m_.q_heads,m_.a,m_.dec_eps);
+            p.kv_heads=m_.q_heads;
+            if (bounded) cmd.groups(mode_==KvMode::b4 ? "dec_attn_cross_q8" : "dec_attn_cross_q4",
+                {q,memory,descriptors,states,h,selection,page_table},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+            else if (!prefill && cross_splits>1) {
+                p.extent=cross_splits;
+                cmd.groups(cross_exact?"decode_cross_partial_exact":"decode_cross_partial",{q,memory,descriptors,states,selection,cross_partial},
+                           MTLSizeMake(m_.q_heads,rows,cross_splits),128/cross_splits,&p,sizeof(p));
+                p.extent=cross_partials;
+                cmd.groups("decode_cross_merge",{cross_partial,h},MTLSizeMake(m_.q_heads,rows,1),32,&p,sizeof(p));
+            } else cmd.groups("decode_cross",{q,memory,descriptors,states,h,selection},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+            project(h,l.co,x,x);
+            feed_forward(cmd,w_,l.ff,x,h,gate,up,rows,m_.e,m_.dec_eps,1,true,{},{},{},fast_decode);
+        }
+        p.out_width=m_.vocab;p.in_width=m_.e;p.extent=limit;p.rows=slots;p.flags=0;
+        if (prefill) {
+            cmd.threads("gather_prompt_tail",{x,h},size_t(slots)*m_.e,&p);
+            rms(cmd,h,w_.bind(m_.dec_norm),h,slots,m_.e,m_.dec_eps);
+        } else {
+            rms(cmd,x,w_.bind(m_.dec_norm),h,slots,m_.e,m_.dec_eps);
+        }
+        const bool mma=slots>=16 && m_.e%32==0;
+        if (!materialize) {
+            const bool mma8=full && pipes_.full_decode()==FullDecodeRoute::head8 && slots>=8 && slots<16;
+            const uint32_t columns=mma || mma8 ? 64 : 32,rows=mma ? 16 : mma8 ? 8 : 4;
+            p.keys=(m_.vocab+columns-1)/columns;
+            const auto name=projection_name(mma ? "head_tile_mma_" : mma8 ? "head_tile_mma8_" : "head_tile_max_",m_.emb.tensor->type);
+            cmd.groups(name,{h,w_.bind(m_.emb),head_output},MTLSizeMake(p.keys,(slots+rows-1)/rows,1),
+                       mma ? 64 : mma8 ? 128 : 256,&p,sizeof(p));
+            cmd.groups("head_finish",{head_output,states,output,selection},MTLSizeMake(slots,1,1),128,&p,sizeof(p));
+            return;
+        }
+        if (mma) {
+            dense(cmd,h,w_.bind(m_.emb),w_.null(),w_.null(),head_output,slots,m_.e,m_.vocab,m_.emb.tensor->type,0,1,true);
+        } else {
+            cmd.groups(projection_name("head_tile_",m_.emb.tensor->type),
+                       {h,w_.bind(m_.emb),w_.null(),w_.null(),head_output},
+                       MTLSizeMake((m_.vocab+3)/4,(slots+3)/4,1),128,&p,sizeof(p));
+        }
+        cmd.groups("head_reduce_advance",{head_output,states,output,selection},MTLSizeMake(slots,1,1),128,&p,sizeof(p));
+    };
+    std::vector<bool> live(batch,false);
+    struct TraceAdmission {
+        uint64_t index=0,refill_us=0;
+        size_t simultaneous_cross_bytes=0;
+    };
+    std::vector<TraceAdmission> admissions(decision_trace_.is_open() ? batch : 0);
+    std::vector<uint32_t> free,active;
+    double gpu_ms=0;
+    size_t residency_highwater=0;
+    auto sample_residency=[&] {
+        if (!bounded || arena.peak()<=residency_highwater) return;
+        residency_highwater=arena.peak();
+        if (auto* counts=Counters::current) counts->residency("nano_decode_arena_peak",w_.resident_bytes());
+    };
+    auto publish_slot=[&](uint32_t slot) {
+        const auto& done=state[slot];
+        if (done.stopped==3 || done.emitted>limit)
+            throw std::runtime_error("nonfinite decoder logits or invalid result in slot "+std::to_string(slot));
+        if (!admissions.empty()) {
+            const auto& trace=admissions[slot];
+            decision_trace_<<"{\"admission\":"<<trace.index<<",\"tokens\":"<<done.emitted
+                           <<",\"decisions\":"<<done.decisions<<",\"end\":\""<<(done.stopped==1?"eos":"limit")
+                           <<"\",\"decoder_position\":"<<done.position<<",\"encoder_rows\":"<<cross[slot].frames
+                           <<",\"cross_kv_bytes\":"<<cross_bytes(cross[slot].frames)
+                           <<",\"refill_us\":"<<trace.refill_us
+                           <<",\"simultaneous_cross_kv_bytes\":"<<trace.simultaneous_cross_bytes<<"}\n";
+            if (!decision_trace_) throw std::runtime_error("cannot write Full decoder decision trace");
+        }
+        const auto* ids=static_cast<const uint32_t*>(output.sub(slot*ids_bytes,ids_bytes).contents());
+        release_pages(slot);
+        complete(slot,{{ids,ids+done.emitted},done.decisions,gpu_ms});
+        live[slot]=false;
+        gpu_ms=0;
+    };
+    while (true) {
+        @autoreleasepool {
+            free.clear();
+            for (uint32_t slot=0;slot<batch;++slot) if (!live[slot]) free.push_back(slot);
+            const bool trace_refill=!admissions.empty() && prefill_logits.empty() && !free.empty();
+            const auto refill_start=trace_refill ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto admitted=free.empty() ? 0 : refill(free);
+            const auto refill_us=trace_refill && admitted ?
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-refill_start).count() : 0;
+            if (admitted>free.size()) throw std::runtime_error("decoder refill exceeded slot credits");
+            if (admitted) {
+                std::memcpy(selection.contents(),free.data(),admitted*sizeof(uint32_t));
+                for (size_t j=0;j<admitted;++j) {
+                    const auto slot=free[j];
+                    live[slot]=true;
+                    if (trace_refill) admissions[slot]={.index=next_admission_++};
+                    state[slot]={0,0,0,0,0,limit,m_.eos,pre};
+                    refresh(slot,pre);
+                }
+                if (trace_refill) {
+                    auto& trace=admissions[free.front()];
+                    trace.refill_us=static_cast<uint64_t>(refill_us);
+                    for (uint32_t slot=0;slot<batch;++slot)
+                        if (live[slot]) trace.simultaneous_cross_bytes+=cross_bytes(cross[slot].frames);
+                }
+                const auto mark=arena.mark();
+                const auto scratch=work_for(uint32_t(admitted)*pre,uint32_t(admitted));
+                Commands cmd(device_,pipes_,"prefill");
+                step(cmd,scratch,uint32_t(admitted),true);
+                const auto submitted=std::chrono::steady_clock::now();
+                gpu_ms+=cmd.finish(AnePacing::Stage::decode);
+                if (observe_gpu) observe_gpu(submitted,std::chrono::steady_clock::now());
+                sample_residency();
+                if (!prefill_logits.empty()) {
+                    if (admitted!=1 || prefill_logits.size()!=m_.vocab || state[free.front()].stopped==3)
+                        throw std::runtime_error("invalid forced-prefix logit capture");
+                    std::memcpy(prefill_logits.data(),scratch.head.contents(),prefill_logits.size_bytes());
+                    release_pages(free.front());
+                    arena.rewind(mark);
+                    return;
+                }
+                arena.rewind(mark);
+            }
+
+            active.clear();
+            for (uint32_t slot=0;slot<batch;++slot) {
+                if (!live[slot]) continue;
+                if (!state[slot].stopped) { active.push_back(slot);continue; }
+                publish_slot(slot);
+            }
+            if (active.empty()) {
+                if (!admitted) break;
+                continue;
+            }
+            std::memcpy(selection.contents(),active.data(),active.size()*sizeof(uint32_t));
+            uint32_t left=0,before=0;
+            for (const auto slot:active) {left=std::max(left,limit-state[slot].emitted);before+=state[slot].decisions;}
+            const uint32_t wave=std::min(left,k_step);
+            if (bounded) {
+                size_t wasted=0;
+                for (const auto slot:active) {
+                    const auto end=std::min(state[slot].position+wave,context);
+                    refresh(slot,end);
+                    wasted+=(pages[slot].size()*16-state[slot].position)*(page_bytes/16);
+                }
+                arena.page_waste(wasted);
+            }
+            const auto mark=arena.mark();
+            const auto scratch=work_for(uint32_t(active.size()),uint32_t(active.size()));
+            // Keep admission and EOS checks at the normal wave boundary.
+            // Give power feedback a chance to pace a long dense wave.
+            const uint32_t stride=pipes_.pacing() && active.size()>=32 ? (active.size()>=48 ? 2 : 4) : wave;
+            const double wave_start=gpu_ms;
+            for (uint32_t first=0;first<wave;first+=stride) {
+                Commands cmd(device_,pipes_,active.size()==batch && wave==k_step ? "generation_full" : "generation_partial");
+                for (uint32_t j=first;j<std::min(first+stride,wave);++j) step(cmd,scratch,uint32_t(active.size()),false);
+                const auto submitted=std::chrono::steady_clock::now();
+                gpu_ms+=cmd.finish(AnePacing::Stage::decode);
+                if (observe_gpu) observe_gpu(submitted,std::chrono::steady_clock::now());
+            }
+            sample_residency();
+            arena.rewind(mark);
+            if (Counters::current || pipes_.pacing()) {
+                uint32_t after=0;
+                for (const auto slot:active) after+=state[slot].decisions;
+                if (auto* counts=Counters::current)
+                    counts->wave(uint32_t(active.size()),wave,after-before,uint32_t(active.size()));
+                if (auto* pace=pipes_.pacing()) pace->wave(after-before,wave,gpu_ms-wave_start);
+            }
+            // Complete at this wave boundary before asking the provider to refill.
+            for (const auto slot:active) {
+                if (!state[slot].stopped) continue;
+                publish_slot(slot);
+            }
+        }
+    }
+}
+}
