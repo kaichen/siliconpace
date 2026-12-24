@@ -49,7 +49,7 @@ std::string_view down_variant() {
 #define DECODE_NAMES(F) "decode_gemv_" #F, "decode_small_m_" #F, "head_tile_" #F, "decode_qkv_" #F, "decode_gate_up_" #F, \
     "head_tile_max_" #F, "head_tile_mma_" #F, "head_tile_mma8_" #F
 constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemv","gemv_batch",
-    "enc_m1_direct_f16",
+    "enc_m1_direct_f16","enc_rms_packed","enc_gate_packed_q8_0",
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
     "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","cross_pack",
     "embed_rows","kv_append","lm_head_partial","argmax_advance","slot_init",
@@ -133,6 +133,8 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if (!name.starts_with("ctc.") && !name.starts_with("wb.")) active_types[size_t(tensor.type)]=true;
     auto needed=[&](std::string_view name) {
         if (!model) return true;
+        if (name=="enc_rms_packed" || name=="enc_gate_packed_q8_0")
+            return full_model_ && active_types[size_t(WeightType::q8_0)];
         if (name=="enc_attn_mma_padded_160") return false;
         if (name=="enc_attn_mma_160") return full_model_ && full_mma_attention(full_production_);
         if (name=="enc_attn_mma_packed_160" || name=="enc_attn_pack_160")
@@ -424,11 +426,18 @@ void dense_scaled_swiglu(Commands& cmd,Buffer packed,Buffer scales,Buffer weight
 void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
                   Buffer x,Buffer h,Buffer gate,Buffer up,uint32_t rows,uint32_t width,float eps,float scale,bool batch,
                   Buffer packed,Buffer row_scales,Buffer tile_max,bool fast_decode) {
-    rms(cmd,x,weights.bind(ff.norm),h,rows,width,eps);
     const auto type=ff.gate.tensor->type;
+    const bool half=packed.object!=nil;
+    auto gate_kernel=cmd.full_model()?gate_variant():"enc_gate2_";
+    if (half && cmd.full_model() && gate_kernel=="enc_gate2_" && width%32==0 &&
+        type==WeightType::q8_0 && type==ff.up.tensor->type) {
+        gate_kernel="enc_gate_packed_";
+        Dispatch p{};
+        p.in_width=width;p.rows=rows;p.epsilon=eps;
+        cmd.groups("enc_rms_packed",{x,weights.bind(ff.norm),h},MTLSizeMake(rows,1,1),32,&p,sizeof(p));
+    } else rms(cmd,x,weights.bind(ff.norm),h,rows,width,eps);
     const bool small=batch && rows<=32;
     const bool tiled=rows>=32 && width%32==0 && (!batch || rows>32);
-    const bool half=packed.object!=nil;
     const bool decoder_tile=fast_decode && rows>=3 && width%32==0 &&
         (rows<=16 || (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
     if ((half || decoder_tile || tiled || (small && width%128==0)) && type==ff.up.tensor->type) {
@@ -436,7 +445,6 @@ void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
         p.rows=rows;p.in_width=width;p.out_width=ff.gate.rows;
         p.flags=(ff.gate_bias?1u:0) | (ff.up_bias?2u:0);
         p.weight_stride=row_bytes(type,width);
-        const auto gate_kernel=cmd.full_model()?gate_variant():"enc_gate2_";
         const uint32_t tile_rows=decoder_tile ? 16u : half ? (gate_kernel=="enc_m1_gate32_"?32u:64u) : rows>=96 ? 64u : 32u;
         const auto name=half ? gate_kernel : decoder_tile ? "dec_gate2_" :
             (tiled ? (tile_rows==64 ? "encoder_gate64_" : "encoder_gate32_") : "decode_gate_up_");

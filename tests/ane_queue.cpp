@@ -251,6 +251,74 @@ void power_feedback() {
     CHECK(!q.claim_ane({}));
 }
 
+void quantized_pacing() {
+    using namespace std::chrono;
+    using Stage=AnePacing::Stage;
+    Tensor fused{"qkv",{32,64},WeightType::q8_0,0,34*64};
+    MatrixTraffic q8;
+    q8.add({&fused,0,32});
+    q8.add({&fused,32,16});
+    q8.add({&fused,48,16});
+    CHECK(q8.bytes==fused.bytes && q8.fp16==64*64);
+    const MatrixTraffic fp16{q8.fp16,q8.fp16};
+    auto exercise=[&](int scale) {
+        AnePacing pace;
+        pace.configure_traffic(q8,fp16);
+        pace.active(true);
+        pace.before_submit(Stage::encode);
+        CHECK(pace.encoder_bytes()==fused.bytes && pace.decoder_bytes()==fp16.bytes);
+        auto t=ScheduleClock::time_point(seconds(1));
+        auto sample=[&](int ms) {
+            auto end=t+milliseconds(ms*scale);
+            pace.observe(t,end,1);
+            t=end;
+        };
+        const auto base=pace.duty(Stage::encode);
+        CHECK(base>fp16.initial_duty(.5));
+        near(pace.duty(Stage::decode),2./3.,.001);
+        for (int i=0;i<100;++i) sample(200);
+        near(pace.duty(Stage::encode),base,.001);
+        pace.observe_power(10*scale,.5,600);
+        pace.observe_power(15*scale,.5,600);
+        CHECK(pace.duty(Stage::encode)<base);
+        pace.observe_power(0,.5,600);
+        near(pace.duty(Stage::encode),base,.001);
+        for (int i=0;i<4;++i) sample(300);
+        const auto reduced=pace.duty(Stage::encode);
+        CHECK(reduced<base && pace.delivery_ms()>200*scale);
+        for (int i=0;i<24;++i) sample(200);
+        near(pace.duty(Stage::encode),base,.001);
+        pace.active(false);
+        CHECK(pace.duty(Stage::encode)==1);
+        return reduced;
+    };
+    near(exercise(1),exercise(3),.001);
+
+    // A burst changes only the overlapping commands. Neither cross setup
+    // nor an unpaced tail should raise the saved share back toward 100%.
+    AnePacing pace;
+    pace.configure_traffic(q8,fp16);
+    pace.active(true);
+    const auto initial=pace.duty(Stage::encode);
+    pace.observe_power(10,.5,600);
+    pace.observe_power(20,.5,600);
+    const auto limited=pace.duty(Stage::encode);
+    pace.before_submit(Stage::encode);
+    pace.completed(Stage::encode,2);
+    pace.active(false);
+    pace.before_submit(Stage::decode);
+    pace.completed(Stage::decode,30);
+    pace.retired(1);
+    const auto profile=pace.profile(1);
+    near(profile.encode_duty,limited,.001);
+    near(profile.decode_duty,2./3.,.001);
+    AnePacing next;
+    next.configure_traffic(q8,fp16);
+    next.seed(profile);
+    next.active(true);
+    CHECK(limited<next.duty(Stage::encode) && next.duty(Stage::encode)<initial);
+}
+
 void cutoff_and_overlap() {
     const EncoderRates rates;
     CHECK(rates.pack(2,0,1,10,14,8,true)==0);
@@ -274,6 +342,7 @@ int main() {
     finish_estimates();
     shared_delivery_rate();
     power_feedback();
+    quantized_pacing();
     final_pack();
     cutoff_and_overlap();
     EncoderQueue cancelled(1);

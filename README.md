@@ -1,6 +1,6 @@
 # FlashASR
 
-FlashASR 在 Apple Silicon Mac 上本地运行 Cohere Transcribe 2。Metal 执行编码和解码。使用 Full Q8_0 时，可让 Core ML 与 Metal 并行编码，由 CPU 根据本次转录的进度分配工作。
+FlashASR 在 Apple Silicon Mac 上本地运行 Cohere Transcribe 2。Metal 执行编码和解码。Full Q8_0、Q3_K_S 和实验性的 Q4_0 可让 Core ML 与 Metal 并行编码。CPU 根据模型的量化布局和实时处理速度分配工作。
 
 ## 构建
 

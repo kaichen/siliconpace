@@ -67,8 +67,8 @@ void transcribe(const RunConfig& c) {
         const bool mixed=c.ane!=AneMode::off;
         const auto type=model.encoder.front().ff1.gate.tensor->type;
         if (adaptive && (c.profile!="throughput" || model.d!=AneEncoder::width || model.encoder.size()!=48 ||
-                         type!=WeightType::q8_0))
-            throw std::runtime_error("--ane-adaptive requires Full Q8_0 and --profile throughput");
+                         (type!=WeightType::q8_0 && type!=WeightType::q4_0 && type!=WeightType::q3_k)))
+            throw std::runtime_error("--ane-adaptive requires Full Q8_0, Q4_0 or Q3_K and --profile throughput");
         if (mixed && (bounded || model.d!=AneEncoder::width || model.encoder.size()!=48))
             throw std::runtime_error("the ANE bucket is defined for the Full 48-layer encoder");
         Tokenizer tokenizer(model.gguf,model.vocab);
@@ -183,6 +183,7 @@ void transcribe(const RunConfig& c) {
             host_queue_budget=quota*(size_t(AneEncoder::mel_bucket)*model.mels+size_t(max_frames)*model.d)*sizeof(float);
             const auto replay=read_ane_replay(replay_path);
             if (adaptive && package.ready() && replay.empty()) {
+                pacing.configure_traffic(model);
                 // A missing package must still take the normal Metal fallback.
                 const auto manifest=package.directory/"encoder-m3500.json";
                 NSData* data=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest.c_str()]];
@@ -193,6 +194,10 @@ void transcribe(const RunConfig& c) {
                         std::to_string(c.max_new_tokens)+"|"+std::to_string(c.materialize_logits)+"|"+
                         std::to_string(c.bench_families);
                     key.append(settings.data(),settings.size());
+                    constexpr std::string_view version="quant-v1";
+                    key.append(version.data(),version.size());
+                    const auto shader=Pipelines::revision();
+                    key.append(shader.data(),shader.size());
                     key.append(prompt.data(),prompt.size()*sizeof(uint32_t));
                     key.append(data.bytes,data.length);
                     profile_store.emplace(key.finish());
@@ -926,6 +931,9 @@ void transcribe(const RunConfig& c) {
             json<<",\n  \"ane_pacing\":{\"samples\":"<<pacing.samples<<",\"wait_ms\":"<<pacing.wait_ms;
             if (pacing.power_samples) json<<",\"gpu_power_samples\":"<<pacing.power_samples;
             json<<",\"profile_loaded\":"<<(pacing.seeded() ? "true" : "false");
+            if (pacing.encoder_bytes())
+                json<<",\"encoder_matrix_bytes\":"<<pacing.encoder_bytes()
+                    <<",\"decoder_step_matrix_bytes\":"<<pacing.decoder_bytes();
             if (learned) json<<",\"learned\":{\"service_ms\":"<<learned->service_ms
                 <<",\"metal_ms_row\":"<<learned->metal_ms_row<<",\"decode_ms\":"<<learned->decode_ms
                 <<",\"tail_ms\":"<<learned->tail_ms<<",\"encode_duty\":"<<learned->encode_duty

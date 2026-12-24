@@ -12,6 +12,18 @@ kernel void rms_rows(device const float* x [[buffer(0)]], device const float* ga
     const float scale=rms_scale(x,p.in_width,p.epsilon,lane);
     for (uint i=lane;i<p.in_width;i+=32) y[i]=(x[i]*scale)*gamma[i];
 }
+// Convert once at the same FP32-to-FP16 boundary as the gate MMA.
+kernel void enc_rms_packed(device const float* x [[buffer(0)]], device const float* gamma [[buffer(1)]],
+    device half* y [[buffer(2)]], constant Dispatch& p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    x+=row*p.in_width;
+    const float scale=rms_scale(x,p.in_width,p.epsilon,lane);
+    for (uint base=0;base<p.in_width;base+=32) {
+        const uint i=base+lane;
+        y[base*p.rows+row*32+lane]=half((x[i]*scale)*gamma[i]);
+    }
+}
+
 kernel void qk_norm_rope(device float* input [[buffer(0)]], device const float* gamma [[buffer(1)]],
     device const DecodeState* state [[buffer(2)]], constant Dispatch& p [[buffer(3)]],
     uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {

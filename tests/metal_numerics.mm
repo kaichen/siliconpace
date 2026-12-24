@@ -316,6 +316,44 @@ void wide_fused_gate(const Device& d,const Pipelines& pipes) {
     }
 }
 
+void packed_q8_gate(const Device& d,const Pipelines& pipes) {
+    // Full encoder width, two output tiles and three rows in the final gate tile.
+    constexpr uint32_t m=67,k=1280,n=64;
+    Dispatch p{};
+    p.rows=m;p.in_width=k;p.out_width=n;p.weight_stride=row_bytes(WeightType::q8_0,k);
+    p.flags=3;p.epsilon=1e-5f;
+    std::vector<float> input(m*k),gain(k);
+    for (size_t i=0;i<input.size();++i) input[i]=float(int(i%131)-65)/37;
+    for (size_t i=0;i<k;++i) gain[i]=0.5f+float(i%29)/31;
+    const auto x=copy(d,input),gamma=copy(d,gain),bias=copy(d,std::vector<float>(n,0.125f));
+    auto weights=[&](int seed) {
+        auto w=d.shared(n*p.weight_stride);
+        for (size_t i=0;i<w.bytes/34;++i) {
+            auto* block=static_cast<int8_t*>(w.contents())+34*i;
+            const _Float16 scale=float(1+i%5)/2048;
+            std::memcpy(block,&scale,sizeof(scale));
+            for (int j=0;j<32;++j) block[2+j]=int((i*7+j*seed)%127)-63;
+        }
+        return w;
+    };
+    const auto gate=weights(11),up=weights(17);
+    const auto ref=d.shared(m*n*4),ref_max=d.shared(m*(n/32)*4);
+    const auto output=d.shared(ref.bytes),maxima=d.shared(ref_max.bytes);
+    std::memset(output.contents(),0xff,output.bytes);
+    std::memset(maxima.contents(),0xff,maxima.bytes);
+    Commands cmd(d,pipes);
+    for (bool packed:{false,true}) {
+        const auto h=d.shared(m*k*(packed?2:4));
+        cmd.groups(packed?"enc_rms_packed":"rms_rows",{x,gamma,h},MTLSizeMake(m,1,1),32,&p,sizeof(p));
+        cmd.groups(packed?"enc_gate_packed_q8_0":"enc_gate2_q8_0",
+                   {h,gate,up,bias,bias,packed?output:ref,packed?maxima:ref_max},
+                   MTLSizeMake(n/32,(m+63)/64,1),256,&p,sizeof(p));
+    }
+    cmd.finish();
+    CHECK(std::memcmp(ref.contents(),output.contents(),ref.bytes)==0);
+    CHECK(std::memcmp(ref_max.contents(),maxima.contents(),ref_max.bytes)==0);
+}
+
 void packed_isolation(const Device& d,const Pipelines& pipes) {
     const Seq sequences[]{{0,1},{1,2}};
     const TileRef tiles[]{{0,0},{1,0}};
@@ -589,6 +627,7 @@ int main(int argc,char** argv) {
         wide_down(d,pipes);
         projection_orientation(d,pipes);
         wide_fused_gate(d,pipes);
+        packed_q8_gate(d,pipes);
         packed_isolation(d,pipes);
         full_mma_attention_boundaries(d,pipes);
         argmax_and_rms(d,pipes);

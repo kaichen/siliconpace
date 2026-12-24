@@ -82,7 +82,33 @@ inline void mma_attention_160(device const float* query,device const float* keys
         }
         simdgroup_store(dot,scores+q0*Tile+k0,Tile);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid<Tile) {
+        if constexpr (Packed) {
+            // Eight lanes own a row. Parallelize max and exp, retaining the
+            // ascending key order of the FP32 denominator accumulation.
+            const uint row=simd*4+lane/8,pair=lane&7,j=pair*2,base=row*Tile;
+            const float scale=(qs*ks)*p.scale;
+            const float s0=scores[base+j],s1=scores[base+j+1];
+            const bool v0=row<qrows && j<n,v1=row<qrows && j+1<n;
+            float high=max(row_max,max(v0?s0*scale:-INFINITY,v1?s1*scale:-INFINITY));
+            #pragma unroll
+            for (uint hop=1;hop<8;hop*=2) high=max(high,simd_shuffle(high,ushort(lane^hop)));
+            const float old=row_mass>0 ? exp(row_max-high) : 0;
+            const float a0=v0 ? exp(s0*scale-high) : 0;
+            const float a1=v1 ? exp(s1*scale-high) : 0;
+            prob[base+j]=half(a0);
+            prob[base+j+1]=half(a1);
+            row_mass*=old;
+            #pragma unroll
+            for (uint i=0;i<8;++i) {
+                const ushort source=ushort((lane&~7u)+i);
+                row_mass+=simd_shuffle(a0,source);
+                row_mass+=simd_shuffle(a1,source);
+            }
+            row_max=high;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            scores[base+pair]=old;
+            scores[base+pair+8]=row<qrows ? row_mass : 1.0f;
+        } else if (tid<Tile) {
             float high=row_max;
             const float scale=(qs*ks)*p.scale;
             if (tid<qrows) for (uint j=0;j<n;++j) high=max(high,scores[tid*Tile+j]*scale);

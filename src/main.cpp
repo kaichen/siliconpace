@@ -13,7 +13,7 @@ void usage(std::ostream& out) {
        <<"  --profile compact|throughput  --enc-batch N  --dec-batch N  --k-step 1..16\n"
        <<"  --nano-arena b4|b8  (Nano models, compact profile)\n"
        <<"  --max-new-tokens N  --align none  --ane|--no-ane|--ane-encoder-only  --ane-model-dir DIR  --ane-inflight 1|2\n"
-       <<"  --ane-adaptive  Full Q8_0 throughput, online ANE/Metal scheduling (10 encoder, 64 decoder, 2 ANE requests)\n"
+       <<"  --ane-adaptive  Full Q8_0/Q4_0/Q3_K throughput, online ANE/Metal scheduling (10 encoder, 64 decoder, 2 ANE requests)\n"
        <<"  Missing Full encoders build in the background with uv and Xcode. --ane-encoder-only waits.\n"
        <<"  --segments|--no-segments\n"
        <<"  --shader-cache DIR  --verify-hash  --bench  --bench-families  --materialize-logits\n";

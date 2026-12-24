@@ -245,8 +245,8 @@ kernel void NAME(device const INPUT* x [[buffer(0)]],device const uchar* w [[buf
 }
 #define INLINE_HALF(NAME,F,ROWS,INPUT,SCALED) INLINE_HALF_IMPL(NAME,F,ROWS,INPUT,SCALED,false)
 
-template<uint Format,uint Rows,bool TileMax=false,bool DecoderTile=false>
-inline void half_gate(device const float* x,device const uchar* wg,device const uchar* wu,
+template<uint Format,uint Rows,bool TileMax=false,bool DecoderTile=false,typename Input=float>
+inline void half_gate(device const Input* x,device const uchar* wg,device const uchar* wu,
     device const float* gb,device const float* ub,device float* product,device float* maxima,constant Dispatch& p,
     uint2 group,uint tid,uint sg,uint lane,threadgroup float* scratch) {
     constexpr uint Cols=32,Threads=Rows*4;
@@ -262,12 +262,14 @@ inline void half_gate(device const float* x,device const uchar* wg,device const 
     float4 cached_g[1]={},cached_u[1]={};
     const uint col=(tid/2)%Cols;
     auto weight=(tid<Cols*2 ? wg : wu)+uint64_t(min(col0+col,p.out_width-1))*p.weight_stride;
-    // Masked tail rows reuse the last valid input, as in half_matrix.
     const uint row=tid/4,j=(tid&3)*8;
-    const auto input=x+uint64_t(min(first+row,p.rows-1))*p.in_width+j;
+    // Packed activations have shape [K/32, rows, 32], so a SIMD group
+    // reads eight adjacent rows with no per-column FP32 conversion.
+    constexpr bool PackedInput=sizeof(Input)==sizeof(half);
+    const auto input=x+uint64_t(min(first+row,p.rows-1))*(PackedInput?32:p.in_width)+j;
     for (uint base=0;base<p.in_width;base+=32) {
         if constexpr (TileMax || DecoderTile) {
-            const auto values=reinterpret_cast<device const float4*>(input+base);
+            const auto values=reinterpret_cast<device const vec<Input,4>*>(input+base*(PackedInput?p.rows:1));
             const auto lo=half4(values[0]),hi=half4(values[1]);
             if constexpr (DecoderTile) {
                 half4 gvalues[4],uvalues[4];
@@ -455,6 +457,15 @@ HALF_FORMAT(q4_0,2)
 HALF_FORMAT(q8_0,8)
 HALF_FORMAT(q3_k,11)
 HALF_FORMAT(q4_k,12)
+
+kernel void enc_gate_packed_q8_0(device const half* x [[buffer(0)]],device const uchar* wg [[buffer(1)]],
+    device const uchar* wu [[buffer(2)]],device const float* gb [[buffer(3)]],device const float* ub [[buffer(4)]],
+    device float* output [[buffer(5)]],device float* tile_max [[buffer(6)]],constant Dispatch& p [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4096];
+    half_gate<8,64,true>(x,wg,wu,gb,ub,output,tile_max,p,group,tid,sg,lane,scratch);
+}
 
 kernel void scale_swiglu_rows(device const float* x [[buffer(0)]],device half* y [[buffer(1)]],
     device float* scales [[buffer(2)]],constant Dispatch& p [[buffer(3)]],

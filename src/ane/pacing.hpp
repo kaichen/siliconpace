@@ -1,6 +1,7 @@
 #pragma once
 #include "ane/gpu_power.hpp"
 #include "ane/profile.hpp"
+#include "model/cohere.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10,6 +11,22 @@
 #include <vector>
 
 namespace flash {
+// Matrix views may share one fused tensor. Count just the rows consumed by
+// each projection, including GGUF block scales and other packing overhead.
+struct MatrixTraffic {
+    size_t bytes=0,fp16=0;
+    void add(Matrix m) {
+        bytes+=m.tensor->bytes/m.tensor->shape[1]*m.rows;
+        fp16+=2*m.tensor->shape[0]*m.rows;
+    }
+    double initial_duty(double base) const {
+        // Only part of a GPU command streams weights. Discount at most a
+        // quarter of the idle-to-work ratio using actual weight savings.
+        const double saving=fp16 ? std::max(0.,1.-double(bytes)/fp16) : 0.;
+        return base/(1.-(1.-base)*saving/4);
+    }
+};
+
 // One transcription. The encoder queue serializes prediction callbacks. Only the
 // Metal submitter touches the timing budget and command windows.
 class AnePacing {
@@ -19,15 +36,33 @@ class AnePacing {
 public:
     enum class Stage {cross,encode,decode};
 
+    void configure_traffic(const Cohere& model) {
+        MatrixTraffic enc,dec;
+        enc.add(model.pre_out);
+        for (const auto& l:model.encoder)
+            for (auto m:{l.ff1.gate,l.ff1.up,l.ff1.down,l.q,l.k,l.v,l.out,l.pw1,l.pw2,
+                         l.ff2.gate,l.ff2.up,l.ff2.down}) enc.add(m);
+        // Bridge and cross K/V run once at admission, outside paced decoding.
+        dec.add(model.emb);
+        for (const auto& l:model.decoder)
+            for (auto m:{l.q,l.k,l.v,l.out,l.cq,l.co,l.ff.gate,l.ff.up,l.ff.down}) dec.add(m);
+        configure_traffic(enc,dec);
+    }
+    void configure_traffic(MatrixTraffic enc,MatrixTraffic dec) {
+        encoder_bytes_=enc.bytes;
+        decoder_bytes_=dec.bytes;
+        encode_=enc.initial_duty(.5);
+        decode_=dec.initial_duty(2./3.);
+    }
+    size_t encoder_bytes() const {return encoder_bytes_;}
+    size_t decoder_bytes() const {return decoder_bytes_;}
     void seed(const AneProfile& prior) {
         prior_=prior;
         active_power_=prior.active_watts;
-        // Neutral sharing on the first recording. Relearn from real work
-        // instead of inheriting the previous recording's last (hot) sample.
-        // A saved endpoint already includes the previous run's upward
-        // adjustments. Shrink toward fair sharing so they cannot compound.
-        if (prior.encode_duty>0) encode_.store(std::lerp(.5,prior.encode_duty,.6));
-        if (prior.decode_duty>0) decode_.store(std::lerp(2./3.,prior.decode_duty,.6));
+        // Keep part of the weight-derived prior so transient contention
+        // from a previous recording cannot compound indefinitely.
+        if (prior.encode_duty>0) encode_=std::lerp(encode_,prior.encode_duty,.25);
+        if (prior.decode_duty>0) decode_=std::lerp(decode_,prior.decode_duty,.25);
     }
     bool seeded() const {return prior_.service_ms>0;}
     void active(bool value) {active_.store(value);}
@@ -90,7 +125,8 @@ public:
             return old>0 ? .5*(old+current) : current;
         };
         return {baseline_,metal_ms_row(),blend(prior_.decode_ms,decoded_ms/decoded),
-                blend(prior_.tail_ms,tail),encode_.load(),decode_.load(),active_power_,interference()};
+                blend(prior_.tail_ms,tail),encode_share_.mean(encode_),decode_share_.mean(decode_),
+                active_power_,interference()};
     }
     // The submitter owns the meter. Charge the cost of a sample against the
     // normal gap before the next command, never against its GPU duration.
@@ -116,20 +152,18 @@ public:
     double watts() const {return watts_;}
     double duty(Stage stage) const {
         if (stage==Stage::cross || !active_.load()) return 1;
-        const double target=stage==Stage::encode ? encode_.load() : decode_.load();
-        // The counter is optional and system-wide. Let a relative power
-        // surge amplify a slowdown actually seen by the ANE.
+        const double target=stage==Stage::encode ? encode_ : decode_;
         const double loss=slowdown_.load();
-        if (busy_<=.35 || !active_power_) return std::max(target*.8,target-loss);
+        // A long gap between bursts can put Metal into a lower clock state.
+        // Bound the combined correction, including when telemetry is absent.
+        const double floor=.9*target;
+        if (busy_<=.35 || !active_power_) return std::max(.93*target,target-loss);
+        // Compare active watts at equal GPU occupancy. Refund little on
+        // cheaper work since throttling can also lower the power reading.
         const double ratio=watts_/busy_/active_power_;
-        // A sustained system-wide slowdown can outlive any GPU burst. Bound
-        // the temporary correction so the two engines do not stall together.
-        // Share one learned power budget across stages. A lower active
-        // power can refund a delay, but never requests more than the target.
-        const double budget=(encode_.load()+decode_.load())/2;
-        const double scaled=std::min(target,std::max(target*.9,budget/ratio));
         const double refund=std::min(loss,std::max(0.,1.-ratio)*target);
-        return std::max(target*.8,scaled-loss+refund);
+        const double ceiling=std::max(.93*target,(encode_+decode_)/(2*ratio));
+        return std::max(floor,std::min(target+refund,ceiling)-loss);
     }
     void before_submit(Stage stage) {
         stage_.store(stage);
@@ -162,7 +196,9 @@ public:
             }
         }
         const double host=std::max(0.,Millis(finished_-submitted_).count()-gpu_ms);
-        budget_=std::max(0.,gpu_ms*(1/duty(stage)-1)+carried_-host);
+        const double share=duty(stage);
+        if (share<1) (stage==Stage::encode ? encode_share_ : decode_share_).add(gpu_ms,share);
+        budget_=std::max(0.,gpu_ms*(1/share-1)+carried_-host);
         carried_=0;
     }
 
@@ -171,6 +207,13 @@ public:
     size_t encoded=0,encoded_rows=0,decoded=0,admitted=0;
     size_t samples=0,power_samples=0;
 private:
+    // Only overlapping commands contribute to the next recording's share.
+    // Weight by duration so many small decode commands do not dominate it.
+    struct Share {
+        double work=0,span=0;
+        void add(double ms,double duty) {work+=ms;span+=ms/duty;}
+        double mean(double fallback) const {return span>0 ? work/span : fallback;}
+    } encode_share_,decode_share_;
     void update(double interval) {
         if (!(interval>0) || !samples++) return; // Pipeline fill.
         if (!baseline_) {
@@ -185,24 +228,22 @@ private:
         baseline_+= (value<baseline_ ? .4 : .045)*(value-baseline_);
         const double loss=std::max(0.,smoothed_/baseline_-1.);
         const double old=slowdown_.load();
-        slowdown_.store(std::clamp(.4*loss,std::max(0.,old-.015),std::min(.08,old+.04)));
+        // Back off on the first large stall, recover over several pairs.
+        const double error=std::max(loss,value/baseline_-1.05);
+        slowdown_.store(std::clamp(.6*error,std::max(0.,old-.012),std::min(.08,old+.04)));
         const auto stage=stage_.load();
         if (stage==Stage::cross) return;
         const bool encoding=stage==Stage::encode;
         auto& n=encoding ? encode_intervals_ : decode_intervals_;
         auto& avg=encoding ? while_encoding_ : while_decoding_;
         avg+=(value-avg)/++n;
-        auto& share=encoding ? encode_ : decode_;
-        // Use actual production work as feedback. Change the budget slowly
-        // under stable delivery and retreat when extra load loses throughput.
-        const double confidence=seeded() ? 3. : 1.;
-        const double step=(loss<.025 ? (encoding ? .005 : .004) : -std::min(.006,loss*.03))/(confidence+n/8.);
-        share.store(std::clamp(share.load()+step,.3,.95));
     }
     std::atomic<bool> active_{false};
     std::atomic<Stage> stage_{Stage::cross};
-    std::atomic<double> encode_{.5},decode_{2./3.},slowdown_{0};
+    std::atomic<double> slowdown_{0};
+    double encode_=.5,decode_=2./3.;
     AneProfile prior_;
+    size_t encoder_bytes_=0,decoder_bytes_=0;
     size_t issued_=0,finished_decisions_=0,longest_=0,encode_intervals_=0,decode_intervals_=0;
     double baseline_=0,while_encoding_=0,while_decoding_=0,step_ms_=0,active_power_=0;
     GpuPower meter_;
