@@ -26,16 +26,14 @@ build/flashasr transcribe --model models/cohere-transcribe-2-q8_0.gguf \
 
 ## 启用 ANE 与 Metal 并行编码
 
-使用 macOS 15 或更高版本、Xcode 的 `coremlcompiler` 和 uv。首次从同一份 Full Q8_0 权重导出并编译 Core ML 模型，输出目录应为空。
+使用 macOS 15 或更高版本。CLI 内置导出脚本。首次生成包需要 PATH 中的 `uv` 和 Xcode 的 `coremlcompiler`。直接运行转录命令即可。
 
 ```sh
-uv run --project tools/coreml --frozen python tools/coreml/export_encoder_v2.py \
-  --model models/cohere-transcribe-2-q8_0.gguf --stages 6 --encoding w8-channel \
-  --compile --output build/coreml/full-ane-v2-s6-w8-ch
-
 build/flashasr transcribe --model models/cohere-transcribe-2-q8_0.gguf \
   --input data/input.wav -l zh --transcript-mode verbatim --align none \
   --profile throughput --ane-adaptive --output-dir runs/hybrid
 ```
 
-调度器从正常转录学习本机速度，无需另跑 benchmark。结果写入 `transcript.txt`、`segments.jsonl` 和 `run.json`。详见[调度策略与实测](docs/ANE_ADAPTIVE.md)。
+首次没有匹配包时，Metal 直接转录。后台进程从本地 GGUF 导出、编译并预加载 Core ML 编码器，通常需要几分钟。准备期间再次转录会继续使用 Metal。缓存就绪后，下一次运行直接加载编译包，无需启动 Python 或 uv。每个 Full 模型在 `~/.cache/flashasr/coreml/` 下约占 1.85 GiB，转换过程中还会使用临时空间。
+
+结果写入 `transcript.txt`、`segments.jsonl` 和 `run.json`。查看 `run.json` 的 `coreml_encoder.package_status` 确认准备进度，查看 `coreml_jobs` 确认实际分工。调度器从正常转录学习本机速度，无需另跑 benchmark。详见[缓存规则、调度策略与实测](docs/ANE_ADAPTIVE.md)。

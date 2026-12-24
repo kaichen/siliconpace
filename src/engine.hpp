@@ -8,7 +8,7 @@
 namespace flash {
 enum class AneMode {off, concurrent, encoder_only, adaptive};
 struct RunConfig {
-    std::filesystem::path model,input,output,shader_cache,ane_model_dir="build/coreml/full-q8_0";
+    std::filesystem::path model,input,output,shader_cache,ane_model_dir;
     std::string language="auto",mode,source,profile="compact";
     uint32_t enc_batch=8,k_step=8,max_new_tokens=0,nano_arena=0,ane_inflight=1;
     std::optional<uint32_t> dec_batch;

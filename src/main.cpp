@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "ane/encoder.hpp"
 #include <charconv>
 #include <iostream>
 #include <stdexcept>
@@ -13,6 +14,7 @@ void usage(std::ostream& out) {
        <<"  --nano-arena b4|b8  (Nano models, compact profile)\n"
        <<"  --max-new-tokens N  --align none  --ane|--no-ane|--ane-encoder-only  --ane-model-dir DIR  --ane-inflight 1|2\n"
        <<"  --ane-adaptive  Full Q8_0 throughput, online ANE/Metal scheduling (10 encoder, 64 decoder, 2 ANE requests)\n"
+       <<"  Missing Full encoders build in the background with uv and Xcode. --ane-encoder-only waits.\n"
        <<"  --segments|--no-segments\n"
        <<"  --shader-cache DIR  --verify-hash  --bench  --bench-families  --materialize-logits\n";
 }
@@ -26,6 +28,12 @@ uint32_t number(std::string_view text,std::string_view name,uint32_t min,uint32_
 }
 int main(int argc,char** argv) {
     try {
+        // The cache worker specializes the compiled model with the same client
+        // and path as transcription, before publishing the manifest.
+        if (argc==3 && std::string_view(argv[1])=="--preload-ane") {
+            flash::AneEncoder::preload(argv[2]);
+            return 0;
+        }
         if (argc==2 && (std::string_view(argv[1])=="--help" || std::string_view(argv[1])=="-h")) {
             usage(std::cout);
             return 0;
@@ -35,7 +43,7 @@ int main(int argc,char** argv) {
             return 2;
         }
         RunConfig c;
-        bool explicit_encoder=false,explicit_requests=false,explicit_package=false;
+        bool explicit_encoder=false,explicit_requests=false;
         c.arguments.assign(argv,argv+argc);
         for (int i=2;i<argc;++i) {
             const std::string_view arg=argv[i];
@@ -68,7 +76,10 @@ int main(int argc,char** argv) {
             else if (arg=="--ane-adaptive") c.ane=flash::AneMode::adaptive;
             else if (arg=="--ane-encoder-only") c.ane=flash::AneMode::encoder_only;
             else if (arg=="--no-ane") c.ane=flash::AneMode::off;
-            else if (arg=="--ane-model-dir") {c.ane_model_dir=value();explicit_package=true;}
+            else if (arg=="--ane-model-dir") {
+                c.ane_model_dir=value();
+                if (c.ane_model_dir.empty()) throw std::runtime_error("empty --ane-model-dir");
+            }
             else if (arg=="--ane-inflight") {c.ane_inflight=number(value(),arg,1,2);explicit_requests=true;}
             else if (arg=="--segments") c.segments=true;
             else if (arg=="--no-segments") c.segments=false;
@@ -89,7 +100,6 @@ int main(int argc,char** argv) {
             if (!explicit_encoder) c.enc_batch=10;
             if (!c.dec_batch) c.dec_batch=64;
             if (!explicit_requests) c.ane_inflight=2;
-            if (!explicit_package) c.ane_model_dir="build/coreml/full-ane-v2-s6-w8-ch";
         }
         flash::transcribe(c);
         return 0;

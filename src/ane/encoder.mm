@@ -16,6 +16,18 @@ namespace {
 NSURL* url(const std::filesystem::path& directory,const char* file) {
     return [NSURL fileURLWithPath:@((directory/file).c_str())];
 }
+NSDictionary* matching_manifest(const std::filesystem::path& directory,std::string_view sha) {
+    NSData* bytes=[NSData dataWithContentsOfURL:url(directory,"encoder-m3500.json")];
+    id json=bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr] : nil;
+    if (![json isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary* info=json;
+    NSString* digest=info[@"source_gguf_sha256"];
+    if (![digest isKindOfClass:NSString.class] || sha!=digest.UTF8String ||
+        ![info[@"schema_version"] isEqual:@1] || ![info[@"layers"] isEqual:@48] ||
+        ![info[@"mel_bucket"] isEqual:@3500] || ![info[@"encoder_bucket"] isEqual:@438] ||
+        ![info[@"width"] isEqual:@1280]) return nil;
+    return info;
+}
 MLModelConfiguration* configuration() {
     auto conf=[MLModelConfiguration new];
     conf.computeUnits=MLComputeUnitsCPUAndNeuralEngine;
@@ -24,6 +36,13 @@ MLModelConfiguration* configuration() {
 std::string error_text(NSError* error) {
     const auto* text=error.localizedDescription.UTF8String;
     return text ? text : "unknown Core ML error";
+}
+MLModel* load_model(const std::filesystem::path& directory) {
+    NSError* error=nil;
+    MLModel* model=[MLModel modelWithContentsOfURL:url(directory,"encoder-m3500.mlmodelc")
+                                     configuration:configuration() error:&error];
+    if (!model) throw std::runtime_error("Core ML load: "+error_text(error));
+    return model;
 }
 uint64_t footprint() {
     task_vm_info_data_t vm{};
@@ -52,6 +71,36 @@ struct AneEncoder::Impl {
     uint64_t load_delta=0;
 };
 
+bool AneEncoder::has_package(const std::filesystem::path& directory,std::string_view sha,bool managed) {
+    @autoreleasepool {
+        auto manifest=matching_manifest(directory,sha);
+        const auto compiled=directory/"encoder-m3500.mlmodelc";
+        std::error_code ec;
+        if (!manifest || !std::filesystem::is_directory(compiled,ec)) return false;
+        if (!managed) return true;
+        NSDictionary* identity=manifest[@"compiled"];
+        if (![manifest[@"stages"] isEqual:@6] || ![manifest[@"weight_encoding"] isEqual:@"w8-channel"] ||
+            ![identity isKindOfClass:NSDictionary.class]) return false;
+        NSArray* entries=identity[@"files"];
+        if (![entries isKindOfClass:NSArray.class] || !entries.count) return false;
+        // Detect incomplete or truncated cache entries without hashing 2 GB on every launch.
+        for (NSDictionary* entry in entries) {
+            if (![entry isKindOfClass:NSDictionary.class]) return false;
+            NSString* name=entry[@"path"];
+            NSNumber* size=entry[@"bytes"];
+            if (![name isKindOfClass:NSString.class] || [name isAbsolutePath] ||
+                [name.pathComponents containsObject:@".."] || ![size isKindOfClass:NSNumber.class]) return false;
+            if (std::filesystem::file_size(compiled/name.fileSystemRepresentation,ec)!=size.unsignedLongLongValue || ec)
+                return false;
+        }
+        return true;
+    }
+}
+
+void AneEncoder::preload(const std::filesystem::path& directory) {
+    @autoreleasepool {load_model(directory);}
+}
+
 AneEncoder::AneEncoder(const std::filesystem::path& directory,std::string_view source_sha256,size_t inflight)
     : impl_(std::make_unique<Impl>()) {
     if (!inflight || inflight>impl_->requests.size()) throw std::invalid_argument("Core ML requires one or two request contexts");
@@ -59,18 +108,10 @@ AneEncoder::AneEncoder(const std::filesystem::path& directory,std::string_view s
     @autoreleasepool {
         const auto start=Clock::now();
         const auto before=footprint();
-        NSData* bytes=[NSData dataWithContentsOfURL:url(directory,"encoder-m3500.json")];
-        id json=bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr] : nil;
-        if (![json isKindOfClass:NSDictionary.class]) throw std::runtime_error("missing or invalid Core ML encoder manifest");
-        NSDictionary* manifest=json;
-        NSString* digest=manifest[@"source_gguf_sha256"];
-        if (![digest isKindOfClass:NSString.class] || source_sha256!=digest.UTF8String ||
-            ![manifest[@"schema_version"] isEqual:@1] || ![manifest[@"layers"] isEqual:@48] ||
-            ![manifest[@"mel_bucket"] isEqual:@3500] || ![manifest[@"encoder_bucket"] isEqual:@438] ||
-            ![manifest[@"width"] isEqual:@1280]) throw std::runtime_error("Core ML manifest does not match the Full GGUF or bucket");
+        if (!matching_manifest(directory,source_sha256))
+            throw std::runtime_error("missing or incompatible Core ML manifest for the Full GGUF and bucket");
+        impl_->model=load_model(directory);
         NSError* error=nil;
-        impl_->model=[MLModel modelWithContentsOfURL:url(directory,"encoder-m3500.mlmodelc") configuration:configuration() error:&error];
-        if (!impl_->model) throw std::runtime_error("Core ML load: "+error_text(error));
         for (size_t i=0;i<inflight;++i) {
             auto& request=impl_->requests[i];
             request.input=[[MLMultiArray alloc] initWithShape:@[@1,@3500,@128] dataType:MLMultiArrayDataTypeFloat32 error:&error];

@@ -24,12 +24,21 @@ add_custom_command(OUTPUT "${EMBEDDED}"
     DEPENDS ${SHADERS} src/metal/abi.h cmake/embed-shaders.py
     VERBATIM)
 
+set(COREML_FILES tools/coreml/cache_encoder.py tools/coreml/export_encoder_v2.py
+    tools/coreml/export_encoder.py tools/coreml/pyproject.toml tools/coreml/uv.lock scripts/convert_full_gguf.py)
+set(COREML_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/coreml_export.hpp")
+add_custom_command(OUTPUT "${COREML_HEADER}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-coreml.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${COREML_HEADER}" ${COREML_FILES}
+    DEPENDS ${COREML_FILES} cmake/embed-coreml.py
+    VERBATIM)
+
 add_library(flashasr_core STATIC
     src/model/gguf.cpp src/model/cohere.cpp src/model/tokenizer.cpp
     src/audio/pcm.mm src/audio/chunker.cpp src/audio/mel.mm
     src/metal/device.mm src/metal/pipelines.mm src/metal/arena.mm
-    src/metal/encoder.mm src/metal/decoder.mm src/ane/encoder.mm
-    src/output/writers.cpp src/bench/counters.mm src/engine.mm "${EMBEDDED}")
+    src/metal/encoder.mm src/metal/decoder.mm src/ane/encoder.mm src/ane/package.mm
+    src/output/writers.cpp src/bench/counters.mm src/engine.mm "${EMBEDDED}" "${COREML_HEADER}")
 target_compile_definitions(flashasr_core PRIVATE ACCELERATE_NEW_LAPACK)
 target_include_directories(flashasr_core PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(flashasr_core PUBLIC $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>

@@ -20,6 +20,8 @@ struct AnePrediction {
 class AneEncoder {
 public:
     static constexpr uint32_t mel_bucket=3500, row_bucket=438, width=1280;
+    static bool has_package(const std::filesystem::path& directory,std::string_view sha,bool managed);
+    static void preload(const std::filesystem::path& directory);
     AneEncoder(const std::filesystem::path& directory,std::string_view source_sha256,size_t inflight=1);
     ~AneEncoder();
     AneEncoder(const AneEncoder&)=delete;

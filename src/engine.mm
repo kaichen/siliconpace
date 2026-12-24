@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "ane/encoder.hpp"
+#include "ane/package.hpp"
 #include "ane/scheduler.hpp"
 #include "audio/mel.hpp"
 #include "bench/counters.hpp"
@@ -62,9 +63,14 @@ void transcribe(const RunConfig& c) {
         if (c.bench) sample_memory("entry");
         Cohere model(c.model);
         const bool adaptive=c.ane==AneMode::adaptive;
+        const bool bounded=c.nano_arena!=0;
+        const bool mixed=c.ane!=AneMode::off;
+        const auto type=model.encoder.front().ff1.gate.tensor->type;
         if (adaptive && (c.profile!="throughput" || model.d!=AneEncoder::width || model.encoder.size()!=48 ||
-                         model.encoder.front().ff1.gate.tensor->type!=WeightType::q8_0))
+                         type!=WeightType::q8_0))
             throw std::runtime_error("--ane-adaptive requires Full Q8_0 and --profile throughput");
+        if (mixed && (bounded || model.d!=AneEncoder::width || model.encoder.size()!=48))
+            throw std::runtime_error("the ANE bucket is defined for the Full 48-layer encoder");
         Tokenizer tokenizer(model.gguf,model.vocab);
         const auto prompt=tokenizer.prompt(c.language,c.mode);
         PcmReader pcm(c.input);
@@ -73,16 +79,18 @@ void transcribe(const RunConfig& c) {
         const auto hash_start=Clock::now();
         const auto model_hash=sha256_file(c.model,c.verify_hash);
         const auto hash_ms=milliseconds(hash_start);
+        const auto* replay_path=std::getenv("FLASHASR_ANE_REPLAY_ROUTE");
+        const auto package=mixed ? resolve_ane_package(c,model_hash.value,type,replay_path && *replay_path) : AnePackage{};
         // Overlap Core ML loading with Metal setup once the model digest is available.
         ScheduleWindow coreml_load_window;
         auto load_ane=[&] {
             coreml_load_window.first=Clock::now();
-            auto ane=std::make_unique<AneEncoder>(c.ane_model_dir,model_hash.value,c.ane_inflight);
+            auto ane=std::make_unique<AneEncoder>(package.directory,model_hash.value,c.ane_inflight);
             coreml_load_window.second=Clock::now();
             return ane;
         };
         std::future<std::unique_ptr<AneEncoder>> loading;
-        if (adaptive && !std::getenv("FLASHASR_ANE_REPLAY_ROUTE"))
+        if (adaptive && package.ready() && !replay_path)
             loading=std::async(std::launch::async,load_ane);
         const auto exe_hash_start=Clock::now();
         const auto engine_hash=executable_sha256(c.verify_hash);
@@ -98,16 +106,11 @@ void transcribe(const RunConfig& c) {
         Weights weights(device,model.gguf);
         Counters counters(c.bench,c.bench_families);
         if (c.bench) counters.residency("model_open",weights.resident_bytes());
-        const bool bounded=c.nano_arena!=0;
-        const bool mixed=c.ane!=AneMode::off;
-        if (mixed && (bounded || model.d!=AneEncoder::width || model.encoder.size()!=48))
-            throw std::runtime_error("the ANE bucket is defined for the Full 48-layer encoder");
         if (bounded && (!compact || model.d!=768 || model.head!=96 || model.e!=1024 || model.kv!=512 || model.decoder.size()!=4))
             throw std::runtime_error("--nano-arena requires a Cohere Nano model and --profile compact");
         const auto kv_mode=!bounded ? KvMode::f32 : c.nano_arena==4 ? KvMode::b4 : KvMode::b8;
         const size_t encoder_overlap_credit=model.encoder.front().ff1.gate.tensor->type==WeightType::q4_k ?
             25'000'000 : 22'000'000;
-        const auto type=model.encoder.front().ff1.gate.tensor->type;
         const uint32_t dec_batch=c.dec_batch.value_or(pipes.full_production() &&
             (type==WeightType::q8_0 || type==WeightType::q3_k) ? 24 : 16);
         const uint32_t batch_limit=bounded ? c.nano_arena : compact ? 1u : std::min(dec_batch,adaptive ? 64u : 32u);
@@ -178,10 +181,10 @@ void transcribe(const RunConfig& c) {
             std::map<size_t,std::pair<ChunkSpan,DecodeResult>> ordered;
             const auto quota=std::max<size_t>(3*batch_limit,EncoderQueue::window);
             host_queue_budget=quota*(size_t(AneEncoder::mel_bucket)*model.mels+size_t(max_frames)*model.d)*sizeof(float);
-            const auto replay=read_ane_replay(std::getenv("FLASHASR_ANE_REPLAY_ROUTE"));
-            if (adaptive && replay.empty()) {
+            const auto replay=read_ane_replay(replay_path);
+            if (adaptive && package.ready() && replay.empty()) {
                 // A missing package must still take the normal Metal fallback.
-                const auto manifest=c.ane_model_dir/"encoder-m3500.json";
+                const auto manifest=package.directory/"encoder-m3500.json";
                 NSData* data=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest.c_str()]];
                 if (data.length) {
                     Digest key;
@@ -263,6 +266,12 @@ void transcribe(const RunConfig& c) {
                 }
             });
             std::jthread ane_worker([&](std::stop_token stop) {
+                if (!package.ready()) {
+                    ane_failure=package.error;
+                    ++ane_fallbacks;
+                    jobs.disable_ane();
+                    return;
+                }
                 std::unique_ptr<AneEncoder> ane;
                 try {
                     ane=loading.valid() ? loading.get() : load_ane();
@@ -940,7 +949,8 @@ void transcribe(const RunConfig& c) {
             json<<'}';
         }
         if (mixed) json<<",\n  \"coreml_encoder\":{\"mode\":"<<json_string(c.ane==AneMode::encoder_only?"encoder_only":"concurrent")
-            <<",\"model_directory\":"<<json_string(c.ane_model_dir.string())<<",\"compute_units\":\"cpuAndNeuralEngine\""
+            <<",\"model_directory\":"<<json_string(package.directory.string())<<",\"compute_units\":\"cpuAndNeuralEngine\""
+            <<",\"package_status\":"<<json_string(package.status)<<",\"package_log\":"<<json_string(package.log.string())
             <<",\"requested_inflight\":"<<c.ane_inflight<<",\"peak_inflight\":"<<ane_peak_inflight
             <<",\"coreml_jobs\":"<<ane_jobs<<",\"metal_jobs\":"<<metal_jobs<<",\"coreml_valid_rows\":"<<ane_valid_rows
             <<",\"metal_valid_rows\":"<<metal_valid_rows<<",\"coreml_padded_rows\":"<<ane_jobs*AneEncoder::row_bucket-ane_valid_rows

@@ -1,10 +1,10 @@
 # Full Q8_0 的 ANE 自适应调度
 
-在 Apple Silicon Mac 上加速长音频转录时，用 `--profile throughput --ane-adaptive` 启用。原有 `--ane`、`--ane-encoder-only` 和纯 Metal 路径保留原来的默认值。
+在 Apple Silicon Mac 上加速长音频转录时，用 `--profile throughput --ane-adaptive` 启用。未启用 ANE 时默认使用 Metal。
 
 ## 运行
 
-从项目根目录运行。使用已生成的 Full Q8_0 GGUF 和 S6 W8 Core ML 编码器。每次选择新的输出目录。
+从项目根目录运行。准备 Full Q8_0 GGUF 和音频文件。每次选择新的输出目录。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -16,11 +16,38 @@ python3 scripts/with_gpu_lock.py -- build/flashasr transcribe \
   --output-dir "runs/ane-adaptive-$(date +%Y%m%d-%H%M%S)"
 ```
 
-CLI 默认使用 `build/coreml/full-ane-v2-s6-w8-ch`、2 个 Core ML 请求、10 段 Metal 编码、64 个解码槽及每轮 8 步。可用 `--ane-model-dir`、`--ane-inflight`、`--enc-batch`、`--dec-batch` 和 `--k-step` 覆盖。内存紧张时可加 `--dec-batch 32`。
+CLI 默认使用 2 个 Core ML 请求、10 段 Metal 编码、64 个解码槽及每轮 8 步。可用 `--ane-inflight`、`--enc-batch`、`--dec-batch` 和 `--k-step` 覆盖。内存紧张时可加 `--dec-batch 32`。
+
+## 首次使用和本地缓存
+
+启用 ANE 时，程序先采用 `--ane-model-dir` 明确指定的目录。未指定时，会复用 `build/coreml` 下匹配该 GGUF 的已有包，包括原有的 `full-ane-v2-s6-w8-ch`。手工目录只读。没有匹配包时，程序查找或生成 `~/.cache/flashasr/coreml/<导出版本>/<GGUF SHA-256>/`。相同内容改名后仍可复用。不同权重、导出逻辑或锁定依赖使用独立目录。
+
+| 使用方式 | 缓存缺失时的行为 |
+| --- | --- |
+| `--ane-adaptive` | Full Q8_0 使用 Metal 转录，后台生成 S6 W8 编码器。 |
+| `--ane` | Full Q8_0、Q3_K_S 和实验性的 Q4_0 混合编码支持后台生成。 |
+| `--ane-encoder-only` | 等待对应的包完成后再使用 Core ML。若准备失败，保留原有 Metal 回退。 |
+| `--no-ane` 或未启用 ANE | 不触发导出。 |
+
+后台进程只读取模型，导出不需要音频。CLI 自带导出脚本和依赖锁文件，按导出版本写入缓存下的 `exporter/`。首次通过 `uv run --frozen` 准备 Python 3.12 环境和依赖，缺少本地依赖时可能需要网络。编译使用 `xcrun coremlcompiler`。同一个缓存键只允许一个导出进程，转录命令退出后它会继续运行。正在进行的转录不切换后端。
+
+FlashASR 在最终缓存路径预加载 `.mlmodelc`，使 Core ML 完成首次专门化。加载成功后才原子发布清单，并清理中间 `.mlpackage`。后续命中直接加载编译包，无需 Python、uv 或源码目录。
+
+查看 `run.json` 中的 `coreml_encoder`。启动时的 `package_status` 为 `preparing` 表示本次先用 Metal，日志路径在 `package_log`。后续 `hit` 表示复用本机缓存，`built` 表示前台等待后就绪，`explicit` 和 `prebuilt` 分别表示手工指定与自动找到的已有包。`unavailable` 时检查 `coreml_failure` 和日志。实际有多少段在 Core ML 上处理以 `coreml_jobs` 为准。
+
+`FLASHASR_ANE_CACHE_DIR` 可指定独立缓存根目录，并跳过对 `build/coreml` 的查找。设为空字符串可关闭自动缓存。显式模型目录始终优先。清单不匹配、文件缺失或截断会触发重新生成。路由回放不会触发导出。Nano 和 Full Q4_K 尚无匹配的自动导出路径。
+
+### 首次准备耗时
+
+在 M2 Max 64 GB 上，把 Release CLI 单独复制到空目录，使用 Full Q8_0、独立空缓存和本机已下载的 uv 依赖。两次 2 分钟中文转录分别在 2.37 秒和 2.54 秒完成，均使用 Metal，输出与原 Metal 路径逐字节一致。两个进程只启动一次导出。
+
+后台准备用时 243.54 秒，其中导出 130.46 秒、编译 3.45 秒、首次 Core ML 加载 104.25 秒。编译包约 1.85 GiB。移走导出环境并从 PATH 移除 uv 后，下一进程加载包用时 0.68 秒。`--ane-encoder-only` 的 4 段、634 个 token 和手工包结果逐字节一致。
+
+随后用同一缓存连续转录 75 分钟中文样本三轮，进程耗时分别为 22.37、23.28、24.67 秒，中位数 23.28 秒。每轮都命中缓存，处理 139 段，零回退。编辑数分别为 2,567、2,567、2,566，均符合原有精度上限。这组实测仍未达到中位数 23 秒的目标。
 
 ## 在线学习
 
-首次运行时，Metal 处理首批真实片段，Core ML 同时处理其他片段。调度器从命令时间和交付间隔估算成本。没有填充音频、额外推理或独立校准阶段。单批短音频直接走 Metal。
+编码器就绪后，Metal 处理首批真实片段，Core ML 同时处理其他片段。调度器从命令时间和交付间隔估算成本。没有填充音频、额外推理或独立校准阶段。单批短音频直接走 Metal。
 
 - Core ML 使用固定形状。Metal 按有效行计算。CPU 在 64 段窗口内优先给 ANE 分配长段，给 Metal 分配短段，按输入顺序发布结果。
 - 两个请求常成对结束。双请求采用第 n 次与第 n−2 次完成的时间差除以 2。单请求使用相邻完成间隔。排除队列空闲、流水线填充和末尾未成对的回调。
@@ -100,6 +127,7 @@ GPU 侧 = 剩余解码时间 + k × 每段 Metal 编码时间
 
 ## 局限
 
+- 自动导出沿用原有编码器和精度边界。`--ane-adaptive` 仍限 Full Q8_0。Full Q4_0 的混合编码在历史验收中有一轮出现 2,580 次编辑，超过该版本 2,577 次的上限。对精度有要求时，Q4_0 使用 `--no-ane`。
 - 这是已完成 Core ML 专门化后的单机测试。首次编译、其他音频、机型及额外负载的表现需要分别测量。前后两组后台负荷不同，整机读数含其他进程。上表反映整版效果，无法拆分各项优化的贡献。
 - 独立交叉对照没有显示开启功率反馈能稳定缩短总耗时。关闭采样还会同时启用原有计时策略及其解码先验，无法单独识别功率读数对每项预测的贡献。
 - 功率来自动态加载的私有 IOReport 接口。接口、权限或 nJ 计数不可用时，程序依靠 ANE 实测交付间隔和 GPU 计时继续调度，无需管理员权限。当前在线版没有固定的瓦数上限或目标毫秒数。
