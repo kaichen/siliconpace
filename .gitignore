@@ -8,6 +8,8 @@ data/
 runs/
 third_party/
 *.gguf
+*.safetensors
+*.onnx
 *.wav
 *.mp4
 *.m4a

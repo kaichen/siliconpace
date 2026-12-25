@@ -50,6 +50,19 @@ target_link_libraries(siliconpace_core PUBLIC ${FOUNDATION} ${METAL} ${ACCELERAT
 add_executable(pacetranscribe apps/pacetranscribe/main.cpp)
 target_link_libraries(pacetranscribe PRIVATE siliconpace_core)
 
+# Keep the speech runtime optional. The launcher resolves its source tree
+# and only prepares its isolated MLX environment when invoked.
+add_library(pacespeech_power MODULE EXCLUDE_FROM_ALL apps/pacespeech/power.cpp)
+target_include_directories(pacespeech_power PRIVATE src)
+target_link_libraries(pacespeech_power PRIVATE "-framework CoreFoundation")
+set_target_properties(pacespeech_power PROPERTIES PREFIX "" SUFFIX ".so")
+add_custom_target(pacespeech ALL
+    DEPENDS pacespeech_power
+    COMMAND "${CMAKE_COMMAND}" -E create_symlink
+            "${CMAKE_CURRENT_SOURCE_DIR}/apps/pacespeech/launch"
+            "${CMAKE_CURRENT_BINARY_DIR}/pacespeech"
+    VERBATIM)
+
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)

@@ -47,3 +47,13 @@ if(EXISTS "${REF}/build/ggml/src/libggml.dylib")
         "${REF}/build/ggml/src/libggml.dylib" "${REF}/build/ggml/src/libggml-base.dylib")
     target_include_directories(bench_kernels PRIVATE "${REF}/ggml/include")
 endif()
+
+add_test(NAME pacespeech_fetch COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_ming_tts.py")
+# Never install speech dependencies or download a checkpoint during CTest.
+set(SPEECH_PYTHON "${PROJECT_SOURCE_DIR}/apps/pacespeech/.venv/bin/python")
+if(EXISTS "${SPEECH_PYTHON}")
+    add_test(NAME pacespeech_runtime COMMAND "${SPEECH_PYTHON}" -B -m unittest discover
+        -s tests -p "test_pacespeech*.py")
+    set_tests_properties(pacespeech_runtime PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" ENVIRONMENT "HF_HUB_OFFLINE=1" RUN_SERIAL TRUE)
+endif()

@@ -1,6 +1,9 @@
 # SiliconPace
 
-SiliconPace 为 Apple Silicon Mac 开发本地 AI 工具。首个应用 [PaceTranscribe](apps/pacetranscribe/main.cpp) 使用 Cohere Transcribe 2 将音频转成文字。模型推理和音频处理都在 Mac 上完成。
+SiliconPace 在 Apple Silicon Mac 上本地处理语音。两个应用可以独立使用。
+
+- [PaceTranscribe](#pacetranscribe) 使用 Cohere Transcribe 2 将录音转为文字。
+- [PaceSpeech](#pacespeech) 使用 Ming-3.0-tts-0.5B Dense 将文字合成为语音。
 
 ## PaceTranscribe
 
@@ -52,6 +55,22 @@ build/pacetranscribe transcribe \
 
 将命令中的 `build/flashasr` 换为 `build/pacetranscribe`，原有 `transcribe` 参数不变。若只有旧缓存目录 `~/.cache/flashasr/`，程序会继续使用它。已有的兼容 Core ML 包无需重新导出。环境变量改用 `PACETRANSCRIBE_*`，未设置时仍读取对应的 `FLASHASR_*`。
 
+## PaceSpeech
+
+[PaceSpeech](docs/PACESPEECH.md) 支持内置音色、自然语言朗读指令、文本文件和标准输入。准备 Apple Silicon Mac、Xcode 工具链、CMake 3.22+、Python 3 和 `uv`，在仓库根目录执行以下命令。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target pacespeech
+build/pacespeech prepare
+build/pacespeech synthesize --text '早上好，今天的阳光很好，我们一起去公园散步吧。' \
+  -l zh --voice 灵小柔 --output-dir runs/speech-demo
+```
+
+首次 `prepare` 通过 [hf-mirror](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 获取固定版本，校验 SHA-256 并在本机生成 Q8 缓存。之后可离线合成。使用 `--precision bf16` 对照原精度，或用 `--precision q4` 启用混合 4/8 位量化。程序根据实际生成耗时和可用的 GPU 功耗数据选择批大小。
+
+每次使用新输出目录。`speech.wav` 是 44.1 kHz 单声道 PCM 音频，`run.json` 记录原文、音色、权重、各批耗时和实时率（RTF）。
+
 ## 测试
 
 ```sh
@@ -59,4 +78,4 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-测试会跳过缺少本地模型或数据的用例。若已构建本地 `third_party/CrispASR`，CMake 会增加对照测试。
+测试会跳过缺少本地模型或数据的用例。配置 CMake 时若已存在 PaceSpeech 的独立 Python 环境，CTest 会自动加入本地语音合成测试。若已构建本地 `third_party/CrispASR`，CMake 会增加对照测试。

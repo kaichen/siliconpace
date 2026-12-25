@@ -1,0 +1,184 @@
+"""Command line for off-line synthesis with the dense Ming-3.0 checkpoint."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from time import perf_counter
+import wave
+
+from . import DEFAULT_CACHE, DEFAULT_MODEL, LANGUAGES
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="pacespeech", description="PaceSpeech • local Ming-3.0-tts-0.5B Dense speech synthesis"
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser("prepare", help="fetch or verify the pinned checkpoint via hf-mirror")
+    generate = commands.add_parser("synthesize", help="write speech.wav and run.json offline")
+    for p in (prepare, generate):
+        p.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="local Ming checkpoint directory")
+        p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE, help="local MLX cache")
+        p.add_argument("--precision", choices=("bf16", "q8", "q4"), default="q8",
+                       help="original, 8-bit affine (default), or mixed 4/8-bit")
+    prepare.add_argument("--verify-only", action="store_true",
+                         help="verify checkpoint SHA-256 hashes without downloading or quantizing")
+    text = generate.add_mutually_exclusive_group(required=True)
+    text.add_argument("--text", help="text to speak")
+    text.add_argument("--input", type=Path, help="UTF-8 text file, or - for stdin")
+    delivery = generate.add_mutually_exclusive_group()
+    delivery.add_argument("--voice", help="built-in Ming voice, e.g. 灵小柔, 灵楷, US_Emma or UK_George")
+    delivery.add_argument("--instruct", help="free-form delivery instruction")
+    generate.add_argument("-l", "--language", choices=LANGUAGES, default="auto")
+    generate.add_argument("--steps", type=int, default=10, help="diffusion steps per patch (default 10)")
+    generate.add_argument("--seed", type=int, default=42)
+    generate.add_argument("--batch-size", choices=("auto", "1", "2", "4"), default="auto",
+                          help="adaptive fragment scheduling (default) or fixed concurrency")
+    generate.add_argument("--no-fast-flow", action="store_true", help="use uncompiled MLX denoising")
+    generate.add_argument("--output-dir", type=Path, required=True, help="new directory for this synthesis")
+    args = parser.parse_args(argv)
+    if args.command == "synthesize":
+        if args.steps < 1:
+            parser.error("--steps must be positive")
+        if not 0 <= args.seed < 2**32:
+            parser.error("--seed must be an unsigned 32-bit integer")
+    return args
+
+
+def read_text(args):
+    text = args.text
+    if text is None:
+        text = sys.stdin.read() if args.input == Path("-") else args.input.read_text(encoding="utf-8-sig")
+    if not text.strip():
+        raise ValueError("Text must not be empty")
+    return text.strip()
+
+
+def choose_voice(text, language):
+    if language == "zh" or (language == "auto" and re.search(r"[\u3400-\u9fff]", text)):
+        return "灵小柔"
+    return "US_Emma"
+
+
+def render(args, text, model, info, directory):
+    import mlx.core as mx
+    import numpy as np
+    from .batch import generate_batch
+    from .fast_flow import install_fast_flow
+    from .runtime import MingRuntime, prepare_prompt, split_text
+    from .scheduler import BatchPlanner, gpu_meter
+
+    runtime = MingRuntime(model)
+    voice = args.voice if args.instruct is not None or args.voice is not None else choose_voice(text, args.language)
+    prompt = prepare_prompt(model, voice, args.instruct, args.language)
+    fragments = split_text(text)
+    compiled = not args.no_fast_flow and install_fast_flow(model)
+    device = mx.device_info()["device_name"]
+    adaptive = args.batch_size == "auto"
+    planner = BatchPlanner(args.cache_dir, device=device, model=info, steps=args.steps, compiled=compiled)
+    poll = gpu_meter()
+    poll()
+    start = perf_counter()
+    timings = []
+    clipped = samples = cursor = 0
+    peak = 0.0
+    with wave.open(str(directory / "speech.wav"), "wb") as out:
+        out.setparams((1, 2, runtime.sample_rate, 0, "NONE", "not compressed"))
+        while cursor < len(fragments):
+            pending = fragments[cursor:cursor + BatchPlanner.WIDTHS[-1]]
+            width = planner.choose(pending, args.batch_size)
+            seeds = [(args.seed + i) % 2**32 for i in range(cursor, cursor + width)]
+            tick = perf_counter()
+            parts = generate_batch(runtime, pending[:width], prompt=prompt, seeds=seeds, steps=args.steps)
+            elapsed = perf_counter() - tick
+            watts = poll()
+            if len(parts) != width:
+                raise RuntimeError("Ming returned an incomplete batch")
+            lengths = []
+            for index, part in enumerate(parts, cursor):
+                if part.ndim != 1 or not part.size or not np.isfinite(part).all():
+                    raise RuntimeError("Ming returned invalid audio")
+                magnitude = np.abs(part)
+                peak = max(peak, float(magnitude.max()))
+                clipped += int((magnitude > 1).sum())
+                samples += part.size
+                lengths.append(part.size)
+                pcm = np.rint(np.clip(part, -1, 1) * 32767).astype("<i2")
+                if not pcm.any():
+                    raise RuntimeError(f"Silent audio at fragment {index + 1}")
+                out.writeframesraw(pcm.tobytes())
+            if adaptive:
+                planner.observe(width, elapsed, max(lengths) / runtime.sample_rate, watts)
+            timings.append(dict(first_fragment=cursor, width=width, seconds=elapsed,
+                                gpu_watts=watts or None, samples=lengths))
+            cursor += width
+
+    generation = perf_counter() - start
+    duration = samples / runtime.sample_rate
+    if adaptive:
+        planner.save()
+    return {
+        "engine": "PaceSpeech", "backend": "MLX Metal", "device": device,
+        "model": str(args.model.resolve()), "precision": args.precision, "weights": info,
+        "text": text, "language": args.language, "voice": voice, "instruct": args.instruct,
+        "seed": args.seed, "steps": args.steps, "compiled_flow": compiled,
+        "batch_size": args.batch_size, "batches": timings, "fragments": len(fragments),
+        "sample_rate": runtime.sample_rate, "samples": samples, "audio_s": duration,
+        "peak": peak, "clipped_samples": clipped, "peak_mlx_bytes": mx.get_peak_memory(),
+        "generation_s": generation, "rtf": generation / duration,
+        "gpu_joules_estimate": sum(t["gpu_watts"] * t["seconds"] for t in timings)
+        if all(t["gpu_watts"] for t in timings) else None,
+    }
+
+
+def execute(args):
+    start = perf_counter()
+    # No network access from tokenizers or inference. Only prepare invokes curl.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    if args.command == "prepare":
+        from scripts.fetch_ming_tts import fetch
+        fetch(args.model, args.verify_only)
+        if args.verify_only:
+            return
+    else:
+        dest = args.output_dir
+        if os.path.lexists(dest):
+            raise FileExistsError(f"Output directory already exists: {dest}")
+        text = read_text(args)
+        if not (args.model / "model.safetensors").is_file():
+            raise FileNotFoundError(f"No checkpoint at {args.model}. Run 'pacespeech prepare' first.")
+
+    from .quantize import load_ming
+    tick = perf_counter()
+    model, info = load_ming(args.model, args.precision, args.cache_dir)
+    load_time = perf_counter() - tick
+    if args.command == "prepare":
+        print(json.dumps(info, indent=2))
+        return
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".pacespeech-", dir=dest.parent) as tmp:
+        work = Path(tmp)
+        report = render(args, text, model, info, work)
+        report.update(load_s=load_time, total_s=perf_counter() - start, status="complete")
+        (work / "run.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        work.rename(dest)
+    print(f"{dest / 'speech.wav'} · {report['audio_s']:.2f}s audio · "
+          f"{report['generation_s']:.2f}s generation · RTF {report['rtf']:.3f}")
+
+
+def main():
+    args = arguments(sys.argv[1:])
+    try:
+        execute(args)
+    except (ImportError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"pacespeech: {exc}")
+
+
+if __name__ == "__main__":
+    main()
