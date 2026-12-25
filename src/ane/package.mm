@@ -51,7 +51,7 @@ void prepare(AnePackage& package,const fs::path& model,std::string_view sha,bool
         throw std::runtime_error(std::strerror(errno));
     }
     // Someone else may have finished while we were opening the log.
-    if (AneEncoder::has_package(target,sha,true)) {
+    if (AneEncoder::has_package(target,sha)) {
         package.status="hit";
         return;
     }
@@ -72,7 +72,7 @@ void prepare(AnePackage& package,const fs::path& model,std::string_view sha,bool
     [log closeFile];
     if (wait) {
         [task waitUntilExit];
-        if (task.terminationStatus || !AneEncoder::has_package(target,sha,true))
+        if (task.terminationStatus || !AneEncoder::has_package(target,sha))
             throw std::runtime_error("Core ML export failed");
         package.status="built";
     }
@@ -85,29 +85,13 @@ AnePackage resolve_ane_package(const RunConfig& config,std::string_view sha,Weig
     @autoreleasepool {
         try {
             const auto* override_dir=app_env("ANE_CACHE_DIR");
-            if (!override_dir) {
-                // Keep existing manual installations working, including the
-                // original --ane path, but never reuse a different GGUF.
-                const fs::path base="build/coreml";
-                if (config.ane!=AneMode::adaptive && AneEncoder::has_package(base/"full-q8_0",sha,false))
-                    return {base/"full-q8_0",{},"prebuilt",{}};
-                const auto legacy=base/(type==WeightType::q3_k ? "full-ane-v2-q3_k_s-s6" :
-                    type==WeightType::q4_0 ? "full-ane-v2-q4_0-s6" : "full-ane-v2-s6-w8-ch");
-                if (AneEncoder::has_package(legacy,sha,false)) return {legacy,{},"prebuilt",{}};
-            }
             if (type!=WeightType::q8_0 && type!=WeightType::q4_0 && type!=WeightType::q3_k)
                 throw std::runtime_error("no Core ML exporter for this weight format");
             if (override_dir && !*override_dir) throw std::runtime_error("Core ML cache disabled");
             const fs::path root=override_dir ? fs::absolute(override_dir) :
                 app_cache(NSHomeDirectory().fileSystemRepresentation)/"coreml";
             package.directory=root/coreml_recipe/sha;
-            if (AneEncoder::has_package(package.directory,sha,true)) return {package.directory,{},"hit",{}};
-            // Only this rename changed the exporter metadata without changing the graph
-            // or dependencies. Future recipes must not inherit the old encoder.
-            if (std::string_view(coreml_recipe)=="full-s6-w8-26858a58e5e6a386") {
-                const auto previous=root/"full-s6-w8-ab74118a8488e514"/sha;
-                if (AneEncoder::has_package(previous,sha,true)) return {previous,{},"hit",{}};
-            }
+            if (AneEncoder::has_package(package.directory,sha)) return {package.directory,{},"hit",{}};
             if (replay) throw std::runtime_error("Core ML routing replay needs an existing package");
             prepare(package,fs::absolute(config.model),sha,config.ane==AneMode::encoder_only);
         } catch (const std::exception& e) {

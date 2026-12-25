@@ -5,18 +5,8 @@
 using namespace flash;
 
 int main() {
-    Temp home;
-    const auto current=home.dir/".cache/siliconpace/pacetranscribe";
-    const auto previous=home.dir/".cache/flashasr";
-    CHECK(app_cache(home.dir)==current);
-    std::filesystem::create_directories(previous);
-    CHECK(app_cache(home.dir)==previous);
-    std::filesystem::create_directories(current);
-    CHECK(app_cache(home.dir)==current);
-
     Temp cache;
-    CHECK(unsetenv("PACETRANSCRIBE_ANE_PROFILE_DIR")==0);
-    CHECK(setenv("FLASHASR_ANE_PROFILE_DIR",cache.dir.c_str(),1)==0);
+    CHECK(setenv("PACETRANSCRIBE_ANE_PROFILE_DIR",cache.dir.c_str(),1)==0);
     const AneProfile first{180,25,8,11,.55,.7,23,.15};
     const AneProfileStore store("full.q8-2");
     CHECK(store.load().service_ms==0);
@@ -55,6 +45,12 @@ int main() {
     CHECK(store.load().service_ms==0);
     std::filesystem::resize_file(path,12);
     CHECK(store.load().service_ms==0);
+    Temp home;
+    CHECK(setenv("HOME",home.dir.c_str(),1)==0);
+    CHECK(unsetenv("PACETRANSCRIBE_ANE_PROFILE_DIR")==0);
+    AneProfileStore("full.q8-2").save(first);
+    const auto profiles=home.dir/".cache/siliconpace/pacetranscribe/ane";
+    CHECK(AneProfileStore("full.q8-2",profiles).load().service_ms==180);
     CHECK(setenv("PACETRANSCRIBE_ANE_PROFILE_DIR","",1)==0);
     store.save(first);
     CHECK(AneProfileStore("full.q8-2").load().service_ms==0);

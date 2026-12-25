@@ -16,28 +16,30 @@ python3 scripts/with_gpu_lock.py -- build/pacetranscribe transcribe \
   --output-dir "runs/ane-adaptive-$(date +%Y%m%d-%H%M%S)"
 ```
 
+`scripts/with_gpu_lock.py` 使用 `/tmp/siliconpace_gpu.lock` 串行运行共享 GPU 的测试。可用 `PACETRANSCRIBE_GPU_LOCK` 指定锁文件路径。
+
 CLI 默认使用 2 个 Core ML 请求、10 段 Metal 编码、64 个解码槽及每轮 8 步。可用 `--ane-inflight`、`--enc-batch`、`--dec-batch` 和 `--k-step` 覆盖。内存紧张时可加 `--dec-batch 32`。
 
 ## 首次使用和本地缓存
 
-全新安装使用 `~/.cache/siliconpace/pacetranscribe/`。升级时，若只有旧目录 `~/.cache/flashasr/`，程序继续使用它。改名前生成的兼容 Core ML 包可直接复用。环境变量优先读取 `PACETRANSCRIBE_*`，未设置时读取对应的 `FLASHASR_*`。
+PaceTranscribe 默认将 Core ML 编码器存放在 `~/.cache/siliconpace/pacetranscribe/coreml/<导出版本>/<GGUF SHA-256>/`。相同内容的 GGUF 改名后仍可复用。权重、导出逻辑或锁定依赖改变时，程序使用独立目录。
 
-启用 ANE 时，程序先采用 `--ane-model-dir` 明确指定的目录。未指定时，会复用 `build/coreml` 下匹配该 GGUF 的已有包，包括原有的 `full-ane-v2-s6-w8-ch`。手工目录只读。没有匹配包时，程序查找或生成 `~/.cache/siliconpace/pacetranscribe/coreml/<导出版本>/<GGUF SHA-256>/`。相同内容改名后仍可复用。不同权重、导出逻辑或锁定依赖使用独立目录。
+使用 `--ane-model-dir` 可直接指定只读的编码器目录。此时程序只加载该目录中的包，不查找或生成自动缓存。
 
 | 使用方式 | 缓存缺失时的行为 |
 | --- | --- |
 | `--ane-adaptive` | Full Q8_0、Q3_K_S 和实验性的 Q4_0 使用 Metal 转录，后台生成对应的 S6 W8 编码器。 |
 | `--ane` | Full Q8_0、Q3_K_S 和实验性的 Q4_0 混合编码支持后台生成。 |
-| `--ane-encoder-only` | 等待对应的包完成后再使用 Core ML。若准备失败，保留原有 Metal 回退。 |
+| `--ane-encoder-only` | 等待对应的包完成后再使用 Core ML。若准备失败，使用 Metal。 |
 | `--no-ane` 或未启用 ANE | 不触发导出。 |
 
 后台进程只读取模型，导出不需要音频。CLI 自带导出脚本和依赖锁文件，按导出版本写入缓存下的 `exporter/`。首次通过 `uv run --frozen` 准备 Python 3.12 环境和依赖，缺少本地依赖时可能需要网络。编译使用 `xcrun coremlcompiler`。同一个缓存键只允许一个导出进程，转录命令退出后它会继续运行。正在进行的转录不切换后端。
 
 PaceTranscribe 在最终缓存路径预加载 `.mlmodelc`，使 Core ML 完成首次专门化。加载成功后才原子发布清单，并清理中间 `.mlpackage`。后续命中直接加载编译包，无需 Python、uv 或源码目录。
 
-查看 `run.json` 中的 `coreml_encoder`。启动时的 `package_status` 为 `preparing` 表示本次先用 Metal，日志路径在 `package_log`。后续 `hit` 表示复用本机缓存，`built` 表示前台等待后就绪，`explicit` 和 `prebuilt` 分别表示手工指定与自动找到的已有包。`unavailable` 时检查 `coreml_failure` 和日志。实际有多少段在 Core ML 上处理以 `coreml_jobs` 为准。
+查看 `run.json` 中的 `coreml_encoder`。启动时的 `package_status` 为 `preparing` 表示本次先用 Metal，日志路径在 `package_log`。后续 `hit` 表示复用本机缓存，`built` 表示前台等待后就绪，`explicit` 表示使用指定的编码器目录。`unavailable` 时检查 `coreml_failure` 和日志。实际有多少段在 Core ML 上处理以 `coreml_jobs` 为准。
 
-`PACETRANSCRIBE_ANE_CACHE_DIR` 可指定独立缓存根目录，并跳过对 `build/coreml` 的查找。设为空字符串可关闭自动缓存。显式模型目录始终优先。清单不匹配、文件缺失或截断会触发重新生成。路由回放不会触发导出。Nano 和 Full Q4_K 尚无匹配的自动导出路径。
+`PACETRANSCRIBE_ANE_CACHE_DIR` 可指定 Core ML 缓存根目录。设为空字符串可关闭自动缓存。清单不匹配、文件缺失或截断会触发重新生成。路由回放不会触发导出。Nano 和 Full Q4_K 尚无匹配的自动导出路径。
 
 ### 首次准备耗时
 

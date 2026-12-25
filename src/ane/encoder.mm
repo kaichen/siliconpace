@@ -71,13 +71,12 @@ struct AneEncoder::Impl {
     uint64_t load_delta=0;
 };
 
-bool AneEncoder::has_package(const std::filesystem::path& directory,std::string_view sha,bool managed) {
+bool AneEncoder::has_package(const std::filesystem::path& directory,std::string_view sha) {
     @autoreleasepool {
         auto manifest=matching_manifest(directory,sha);
         const auto compiled=directory/"encoder-m3500.mlmodelc";
         std::error_code ec;
         if (!manifest || !std::filesystem::is_directory(compiled,ec)) return false;
-        if (!managed) return true;
         NSDictionary* identity=manifest[@"compiled"];
         if (![manifest[@"stages"] isEqual:@6] || ![manifest[@"weight_encoding"] isEqual:@"w8-channel"] ||
             ![identity isKindOfClass:NSDictionary.class]) return false;

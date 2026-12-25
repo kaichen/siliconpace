@@ -34,6 +34,12 @@ int main() {
     manifest(hash);
     CHECK(resolve(false).status=="hit");
     CHECK(resolve_ane_package(config,other,WeightType::q8_0,true).directory!=dir);
+    // A valid manifest in another recipe must not satisfy this lookup.
+    const auto alternate=cache.dir/"different-recipe"/hash;
+    fs::create_directories(alternate.parent_path());
+    fs::rename(dir,alternate);
+    CHECK(!resolve().ready());
+    fs::rename(alternate,dir);
     manifest(other);
     CHECK(!resolve().ready());
     manifest(hash);

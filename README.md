@@ -49,11 +49,7 @@ build/pacetranscribe transcribe \
 
 首次缺少匹配的编码器时，PaceTranscribe 先用 Metal 完成本次转录，同时在后台从本地 GGUF 导出、编译并预加载 Core ML 包。准备通常需要几分钟，首次安装导出依赖可能需要联网。下次转录直接加载已完成的包，无需启动 Python 或 uv。
 
-全新安装默认将编码器放在 `~/.cache/siliconpace/pacetranscribe/coreml/`。每个 Full 模型约占 1.85 GiB。查看 `run.json` 的 `coreml_encoder.package_status` 确认缓存状态，查看 `coreml_encoder.coreml_jobs` 确认实际交给 Core ML 的片段数。详见[缓存、调度和实测结果](docs/ANE_ADAPTIVE.md)。
-
-### 从 FlashASR 升级
-
-将命令中的 `build/flashasr` 换为 `build/pacetranscribe`，原有 `transcribe` 参数不变。若只有旧缓存目录 `~/.cache/flashasr/`，程序会继续使用它。已有的兼容 Core ML 包无需重新导出。环境变量改用 `PACETRANSCRIBE_*`，未设置时仍读取对应的 `FLASHASR_*`。
+PaceTranscribe 默认将编码器放在 `~/.cache/siliconpace/pacetranscribe/coreml/`。每个 Full 模型约占 1.85 GiB。查看 `run.json` 的 `coreml_encoder.package_status` 确认缓存状态，查看 `coreml_encoder.coreml_jobs` 确认实际交给 Core ML 的片段数。详见[缓存、调度和实测结果](docs/ANE_ADAPTIVE.md)。
 
 ## PaceSpeech
 

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Serialize heavy M2 Max GPU/MPS benchmarks across parallel worker tracks."""
+"""Serialize SiliconPace benchmarks that share the GPU."""
 
 import fcntl
 import os
 import subprocess
 import sys
 
-# Keep the same lock as older checkouts when benchmarking on one Mac.
-LOCK_PATH = os.environ.get("PACETRANSCRIBE_GPU_LOCK", os.environ.get("FLASHASR_GPU_LOCK", "/tmp/flashasr_gpu.lock"))
+LOCK_PATH = os.environ.get("PACETRANSCRIBE_GPU_LOCK", "/tmp/siliconpace_gpu.lock")
 
 
 def main() -> int:
@@ -17,7 +16,7 @@ def main() -> int:
     if not argv:
         print("usage: with_gpu_lock.py -- <command> [args...]", file=sys.stderr)
         return 2
-    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(LOCK_PATH) or ".", exist_ok=True)
     with open(LOCK_PATH, "w") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
