@@ -46,6 +46,48 @@ inline void full_cross_moments(device const float* q,device const float* key,dev
         full_cross_block<false>(query,key,value,stride,base,last,dot_scale,lane,peak,mass,moments);
 }
 
+// Preserve the 2x2 partition boundaries and order of the split production reduction.
+kernel void decode_cross_fused(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]],
+    device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]],
+    device const uint* selected [[buffer(4)]],device float* output [[buffer(5)]],
+    constant Dispatch& p [[buffer(6)]],uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float split[4*CrossPartial];
+    const uint row=group.y,head=group.x,slot=selected[row/p.origin],stripe=row*p.heads+head;
+    const uint n=state[slot].stopped ? 0 : slots[slot].frames;
+    const uint a=n*(simd/2)/2,b=n*(simd/2+1)/2;
+    const uint first=a+(b-a)*(simd%2)/2,last=a+(b-a)*(simd%2+1)/2;
+    const auto k=reinterpret_cast<device const float*>(arena+slots[slot].cross_key)+head*128;
+    const auto v=reinterpret_cast<device const float*>(arena+slots[slot].cross_value)+head*128;
+    float peak=-INFINITY,mass=0,weighted[4]={};
+    full_cross_moments(q+stripe*128,k,v,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
+    auto here=split+simd*CrossPartial;
+    if (lane==0) {here[0]=peak;here[1]=mass;}
+    for (uint i=0;i<4;++i) here[2+lane+i*32]=weighted[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd!=0) return;
+    float weights[4],peaks[2],masses[2];
+    for (uint j=0;j<2;++j) {
+        auto pair=split+2*j*CrossPartial;
+        peaks[j]=max(pair[0],pair[CrossPartial]);
+        weights[2*j]=pair[1]>0 ? exp(pair[0]-peaks[j]) : 0;
+        weights[2*j+1]=pair[CrossPartial+1]>0 ? exp(pair[CrossPartial]-peaks[j]) : 0;
+        masses[j]=weights[2*j]*pair[1]+weights[2*j+1]*pair[CrossPartial+1];
+    }
+    const float maximum=max(peaks[0],peaks[1]);
+    const float s0=masses[0]>0 ? exp(peaks[0]-maximum) : 0,s1=masses[1]>0 ? exp(peaks[1]-maximum) : 0;
+    // The split merge accumulates partition 0 first. Fuse only the second
+    // multiply into the add so rounding matches the two-dispatch path.
+    const float total=fma(masses[1],s1,masses[0]*s0);
+    for (uint i=0;i<4;++i) {
+        const uint col=lane+i*32;
+        auto v=split+2+col;
+        const float m0=weights[0]*v[0]+weights[1]*v[CrossPartial];
+        const float m1=weights[2]*v[2*CrossPartial]+weights[3]*v[3*CrossPartial];
+        output[stripe*128+col]=total>0 ? fma(s1,m1,s0*m0)/total : 0;
+    }
+}
+
 kernel void decode_cross_partial(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]],
     device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]],
     device const uint* selected [[buffer(4)]],device float* partials [[buffer(5)]],

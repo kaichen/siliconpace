@@ -228,6 +228,32 @@ void projection_orientation(const Device& d,const Pipelines& pipes) {
 }
 
 void wide_down(const Device& d,const Pipelines& p) {
+    {
+        constexpr uint32_t rows=24,width=3072,cols=1024;
+        const uint32_t stride=row_bytes(WeightType::q8_0,width);
+        auto weights=d.shared(stride*cols);
+        auto data=static_cast<std::byte*>(weights.contents());
+        for (size_t i=0;i<weights.bytes;i+=34) {
+            const _Float16 scale=0.001f;
+            std::memcpy(data+i,&scale,2);
+            for (size_t j=2;j<34;++j) data[i+j]=std::byte((i+j)%255);
+        }
+        std::vector<float> input(rows*width);
+        for (size_t i=0;i<input.size();++i) input[i]=float(int(i%61)-30)/3;
+        input[width-1]=131072;
+        auto x=copy(d,input),res=copy(d,std::vector<float>(rows*cols,0.1f));
+        auto ref=d.shared(rows*cols*4),out=d.shared(rows*cols*4);
+        for (uint32_t m:{2,21,24}) {
+            Commands cmd(d,p);
+            dense(cmd,x,weights,res,res,ref,m,width,cols,WeightType::q8_0,10,1,true);
+            Dispatch args{};
+            args.rows=m;args.in_width=width;args.out_width=cols;args.weight_stride=stride;args.flags=10;args.scale=1;
+            cmd.groups(m==2 ? "decode_down2_q8_0" : "decode_down8_q8_0",{x,weights,res,res,out},
+                       MTLSizeMake(cols/4,m==2 ? 1 : (m+7)/8,1),128,&args,sizeof(args));
+            cmd.finish();
+            CHECK(std::memcmp(out.contents(),ref.contents(),size_t(m)*cols*4)==0);
+        }
+    }
     constexpr uint32_t k=3840,n=1280,m=97;
     std::vector<float> weights(size_t(k)*n,0);
     for (uint32_t j=0;j<n;++j) {weights[j*k]=0.25f;weights[j*k+1]=0.125f;weights[j*k+2]=0.5f;}
@@ -528,8 +554,8 @@ void paged_causality(const Device& d,const Pipelines& pipes) {
 }
 
 void full_decode_attention(const Device& d,const Pipelines& pipes) {
-    constexpr uint32_t heads=8,kv_heads=4,width=128,prompt=3,slots=3,rows=slots*prompt;
-    const std::array lengths{438u,17u,1u};
+    constexpr uint32_t heads=8,kv_heads=4,width=128,prompt=3,slots=4,rows=slots*prompt;
+    const std::array lengths{438u,17u,1u,404u};
     constexpr uint32_t self_tokens=19;
     std::array<CacheSlot,slots> descriptors{};
     size_t storage=0;
@@ -544,13 +570,19 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
     auto kv=d.shared(storage),map=d.shared(sizeof(descriptors)),state=d.shared(slots*sizeof(DecodeState)),selected=d.shared(slots*4);
     std::memcpy(map.contents(),descriptors.data(),sizeof(descriptors));
     auto base=static_cast<std::byte*>(kv.contents());
+    // Non-periodic scores expose rounding differences in the final split reduction.
+    uint32_t seed=219815;
+    auto sample=[&] {
+        seed=1664525u*seed+1013904223u;
+        return float(seed>>8)*0x1p-23f-1.0f;
+    };
     for (uint32_t i=0;i<slots;++i) {
         const auto slot=descriptors[i];
         auto* k=reinterpret_cast<float*>(base+slot.cross_key);
         auto* v=reinterpret_cast<float*>(base+slot.cross_value);
         for (uint32_t j=0;j<slot.frames*heads*width;++j) {
-            k[j]=float(int(j%11)-5)/16;
-            v[j]=float(i+1)+float(int(j%17)-8)/32;
+            k[j]=sample();
+            v[j]=sample();
         }
         auto* half_k=reinterpret_cast<_Float16*>(base+slot.key);
         auto* half_v=reinterpret_cast<_Float16*>(base+slot.value);
@@ -560,12 +592,12 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         }
     }
     auto* slots_state=static_cast<DecodeState*>(state.contents());
-    slots_state[0]=slots_state[1]=slots_state[2]={15,0,0,0,0,32,7,3};
+    std::fill_n(slots_state,slots,DecodeState{15,0,0,0,0,32,7,3});
     slots_state[1].stopped=1;
-    const uint32_t order[]{1,2,0};
+    const uint32_t order[]{1,2,0,3};
     std::memcpy(selected.contents(),order,sizeof(order));
     std::vector<float> query(size_t(rows)*heads*width);
-    for (uint32_t i=0;i<query.size();++i) query[i]=float(int(i%31)-15)/32;
+    std::generate(query.begin(),query.end(),sample);
     const auto q=copy(d,query),reference=d.shared(q.bytes),result=d.shared(q.bytes);
     const auto partial=d.shared(size_t(rows)*heads*4*FullCrossPartialFloats*sizeof(float));
     Dispatch p{};
@@ -583,6 +615,13 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         for (size_t i=0;i<query.size();++i)
             near(static_cast<const float*>(result.contents())[i],static_cast<const float*>(reference.contents())[i],.00001f);
         for (uint32_t i=0;i<prompt*heads*width;++i) near(static_cast<const float*>(result.contents())[i],0,0);
+        if (splits==2) {
+            auto fused=d.shared(q.bytes);
+            Commands check(d,pipes);
+            check.groups("decode_cross_fused",{q,kv,map,state,selected,fused},grid,128,&p,sizeof(p));
+            check.finish();
+            CHECK(std::memcmp(fused.contents(),result.contents(),result.bytes)==0);
+        }
     }
     Commands exact(d,pipes);
     p.extent=4;

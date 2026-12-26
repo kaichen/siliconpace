@@ -54,9 +54,9 @@ constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
     "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","cross_pack",
     "embed_rows","kv_append","lm_head_partial","argmax_advance","slot_init",
-    "decode_qk_rope_append","decode_self_gqa","decode_cross","decode_self_pair","decode_cross_partial","decode_cross_partial_exact","decode_cross_merge",
+    "decode_qk_rope_append","decode_self_gqa","decode_cross_fused","decode_cross","decode_self_pair","decode_cross_partial","decode_cross_partial_exact","decode_cross_merge",
     "head_reduce_advance","head_finish","embed_slots","gather_prompt_tail","cross_scatter",
-    "conv_glu_tile","flash_enc_tile","scale_swiglu_rows","enc_pack_down_input",
+    "conv_glu_tile","flash_enc_tile","decode_down8_q8_0","decode_down2_q8_0","scale_swiglu_rows","enc_pack_down_input",
     "enc_qk_rms_rope","enc_conv9","enc_attn_160","enc_attn_mma_160","enc_attn_mma_packed_160","enc_attn_mma_padded_160","enc_attn_pack_160",
     "enc_attn_96","enc_attn_96_half",
     "enc_rope_panel","enc_store_half","enc_copy_rows","enc_conv_panel",
@@ -134,6 +134,8 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if (!name.starts_with("ctc.") && !name.starts_with("wb.")) active_types[size_t(tensor.type)]=true;
     auto needed=[&](std::string_view name) {
         if (!model) return true;
+        if (name.starts_with("decode_down") || name=="decode_cross_fused")
+            return full_decode_==FullDecodeRoute::split && active_types[size_t(WeightType::q8_0)];
         if (name=="enc_rms_packed" || name=="enc_gate_packed_q8_0")
             return full_model_ && active_types[size_t(WeightType::q8_0)];
         if (name=="enc_attn_mma_padded_160") return false;
@@ -336,6 +338,15 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
     MTLSize groups=MTLSizeMake((out+3)/4,rows,1);
     std::string specialized;
     NSUInteger threads=128;
+    // Wide decoder down projections retain FP32 dot order. Share each Q8 block across more rows
+    // only where the extra accumulators offset rereading the weights.
+    if (fast_decode && cmd.full_decode()==FullDecodeRoute::split && (flags&8) && type==WeightType::q8_0 &&
+        in==3072 && out==1024 && (rows==2 || (rows>=20 && rows<=32))) {
+        const uint32_t tile=rows==2 ? 2 : 8;
+        cmd.groups(rows==2 ? "decode_down2_q8_0" : "decode_down8_q8_0",{x,w,b,residual,y},
+                   MTLSizeMake((out+3)/4,(rows+tile-1)/tile,1),128,&p,sizeof(p));
+        return;
+    }
     if (fast_decode && rows>=3 && rows<=(cmd.adaptive() ? 64u : 32u) && in%32==0 && !(flags&8)) {
         if (cmd.full_decode()==FullDecodeRoute::tail && rows>16 && rows<=24 && !output_freq) {
             p.rows=16;
@@ -470,7 +481,7 @@ void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
         dense_scaled_swiglu(cmd,packed,row_scales,weights.bind(ff.down),weights.bind(ff.down_bias),x,x,
                             rows,uint32_t(ff.down.tensor->shape[0]),ff.down.rows,ff.down.tensor->type,flags,scale);
     } else {
-        linear(cmd,weights,gate,ff.down,x,rows,ff.down_bias,x,scale,0,batch,true);
+        linear(cmd,weights,gate,ff.down,x,rows,ff.down_bias,x,scale,0,batch,true,fast_decode);
     }
 }
 }

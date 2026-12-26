@@ -203,6 +203,8 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
     const bool paired_self=full && full_paired_self(production) && !materialize;
     const auto cross_splits=full && !materialize ? full_cross_splits(production) : 1;
     const bool cross_exact=cross_splits==2 && full_cross_exact();
+    const bool fused_cross=cross_splits==2 && !cross_exact && pipes_.full_decode()==FullDecodeRoute::split &&
+        m_.decoder.front().ff.down.tensor->type==WeightType::q8_0;
     const uint32_t cross_partials=cross_exact ? 4 : cross_splits;
     struct Work {Buffer x,h,q,k,v,gate,up,head,cross_partial;};
     auto work_for=[&](uint32_t rows,uint32_t slots) {
@@ -211,7 +213,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
                     arena.floats(size_t(rows)*m_.kv),arena.floats(size_t(rows)*m_.kv),
                     arena.floats(size_t(rows)*m_.u),arena.floats(size_t(rows)*m_.u),
                     arena.take(size_t(slots)*(materialize ? m_.vocab*4 : (m_.vocab+31)/32*sizeof(HeadItem))),
-                    cross_splits>1 && rows==slots ? arena.floats(size_t(rows)*m_.q_heads*cross_partials*FullCrossPartialFloats) : Buffer{}};
+                    cross_splits>1 && !fused_cross && rows==slots ? arena.floats(size_t(rows)*m_.q_heads*cross_partials*FullCrossPartialFloats) : Buffer{}};
     };
 
     auto step=[&](Commands& cmd,const Work& scratch,uint32_t slots,bool prefill) {
@@ -251,6 +253,8 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             p.kv_heads=m_.q_heads;
             if (bounded) cmd.groups(mode_==KvMode::b4 ? "dec_attn_cross_q8" : "dec_attn_cross_q4",
                 {q,memory,descriptors,states,h,selection,page_table},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+            else if (!prefill && fused_cross)
+                cmd.groups("decode_cross_fused",{q,memory,descriptors,states,selection,h},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             else if (!prefill && cross_splits>1) {
                 p.extent=cross_splits;
                 cmd.groups(cross_exact?"decode_cross_partial_exact":"decode_cross_partial",{q,memory,descriptors,states,selection,cross_partial},

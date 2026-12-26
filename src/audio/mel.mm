@@ -62,19 +62,24 @@ uint32_t Mel::compute(std::span<const int16_t> pcm, std::span<float> output,
         const auto count=std::min(tile,frames-first);
         for (uint32_t row=0;row<count;row+=4) {
             const auto lanes=std::min(4u,count-row);
-            imag.fill(Four{});
-            for (uint32_t i=0;i<fft_size;++i) {
-                const auto k=uint32_t(bit_reverse_[i]);
+            // Repeat the final frame in inactive lanes. Only live lanes reach power.
+            const auto* p=emphasized.data()+size_t(first+row)*m.hop;
+            const auto* q=p+std::min(1u,lanes-1)*m.hop;
+            const auto* r=p+std::min(2u,lanes-1)*m.hop;
+            const auto* s=p+(lanes-1)*m.hop;
+            const auto sample=[&](uint32_t k) {
                 const uint32_t j=k-(fft_size-m.win)/2;
-                Four samples{};
-                if (j<m.win) {
-                    for (uint32_t lane=0;lane<lanes;++lane)
-                        samples[lane]=emphasized[size_t(first+row+lane)*m.hop+k];
-                    samples*=window[j];
-                }
-                real[i]=samples;
+                return j<m.win ? Four{p[k],q[k],r[k],s[k]}*window[j] : Four{};
+            };
+            // Adjacent bit-reversed indices differ by 256. Fuse the real first stage.
+            imag.fill(Four{});
+            for (uint32_t i=0;i<fft_size;i+=2) {
+                const uint32_t k=bit_reverse_[i];
+                const Four a=sample(k),b=sample(k+fft_size/2);
+                real[i]=a+b;
+                real[i+1]=a-b;
             }
-            for (uint32_t n=2;n<=fft_size;n*=2)
+            for (uint32_t n=4;n<=fft_size;n*=2)
                 for (uint32_t i=0;i<fft_size;i+=n)
                     for (uint32_t j=0;j<n/2;++j) {
                         const uint32_t a=i+j,b=a+n/2,index=n/2-1+j;
