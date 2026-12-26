@@ -4,6 +4,7 @@ SiliconPace 在 Apple Silicon Mac 上本地处理语音。两个应用可以独�
 
 - [PaceTranscribe](#pacetranscribe) 使用 Cohere Transcribe 2 将录音转为文字。
 - [PaceSpeech](#pacespeech) 使用 Ming-3.0-tts-0.5B Dense 将文字合成为语音。
+- [PaceAPI](#paceapi) 在一台 Mac 上提供两款应用共用的网页和 HTTP 接口。
 
 两款应用都支持 `--pace eco|balanced|max`。默认 `balanced` 在前台应用繁忙或检测到内存带宽争用时，让出一部分 GPU 和 CPU 时间。`eco` 平时也留出余量，`max` 优先当前任务。三档都会响应严重热压力。查看 `run.json` 中的 `pace` 了解退让原因和实际采样。详见[架构与预算策略](docs/ARCHITECTURE.md)。
 
@@ -70,6 +71,19 @@ build/pacespeech synthesize --text '早上好，今天的阳光很好，我们�
 每次使用新输出目录。`speech.wav` 是 44.1 kHz 单声道 PCM 音频，`run.json` 记录原文、音色、权重、各批耗时和实时率（RTF）。
 
 同一个进程需要连续合成多段文本时，使用 [`build/pacespeech worker`](docs/PACESPEECH.md#常驻-worker)。每行输入一个 JSON 请求，Worker 保留模型和已编译的扩散图，每条请求单独写入输出目录。关闭标准输入即可退出。
+
+## PaceAPI
+
+浏览器可以合成、试听、下载语音，也可以上传录音获取文本。服务提供 OpenAI 风格的 `/v1/audio/speech`、`/v1/audio/transcriptions` 和 `/v1/models`。PaceSpeech 常驻，PaceTranscribe 根据录音长度选择解码批次和编码设备。
+
+准备好上面的 Full Q8_0 模型、PaceTranscribe 和 PaceSpeech，再安装 Node.js 22+ 与支持 `fd:` 的 FFmpeg。
+
+```sh
+npm ci --prefix apps/paceapi --ignore-scripts
+node apps/paceapi/server.mjs
+```
+
+打开 [本机语音工作台](http://127.0.0.1:8765/)。首次启动时，服务在 `~/.config/siliconpace/api.key` 生成访问密钥。详见[局域网部署、ANE 配置与 API 示例](docs/PACEAPI.md)。
 
 ## 测试
 
