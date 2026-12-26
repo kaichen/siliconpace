@@ -254,16 +254,21 @@ class JsonWorker {
 }
 
 export class Engines {
-  constructor({ pace = 'balanced', batchSize = 'auto', aneDir } = {}) {
+  constructor({ pace = 'balanced', batchSize = 'auto', aneDir, asrModel = model,
+    speechModel = join(root, 'models/ming-3.0-tts-0.5b'), precision = 'q8' } = {}) {
+    this.asrModel = resolve(asrModel);
+    this.speechModel = resolve(speechModel);
+    this.precision = precision;
     this.pace = pace;
     this.aneDir = aneDir && resolve(aneDir);
     this.tts = new JsonWorker(python, [
-      '-B', '-m', 'apps.pacespeech', 'worker', '--precision', 'q8',
+      '-B', '-m', 'apps.pacespeech', 'worker', '--model', this.speechModel,
+      '--precision', precision,
       '--batch-size', batchSize, '--pace', pace,
     ], { env: { ...process.env, HF_HUB_OFFLINE: '1',
       SILICONPACE_PACE_LIB: join(root, 'build/libsiliconpace_pace.dylib') } });
     this.asr = new JsonWorker(asr, [
-      'worker', '--model', model, '--transcript-mode', 'verbatim', '--profile', 'throughput',
+      'worker', '--model', this.asrModel, '--transcript-mode', 'verbatim', '--profile', 'throughput',
       '--pace', pace, '--segments', '--pcm-only',
       ...(this.aneDir ? ['--ane-adaptive', '--ane-model-dir', this.aneDir] : ['--no-ane']),
     ]);
@@ -273,9 +278,9 @@ export class Engines {
   get transcriptionLoaded() { return this.asr.loaded; }
 
   async check() {
-    await Promise.all([access(asr), access(model), access(python),
-      access(join(root, 'models/ming-3.0-tts-0.5b/q8/model.safetensors'))
-        .catch(() => access(join(root, 'models/ming-3.0-tts-0.5b/model.safetensors'))),
+    await Promise.all([access(asr), access(this.asrModel), access(python),
+      access(join(this.speechModel, this.precision, 'model.safetensors'))
+        .catch(() => access(join(this.speechModel, 'model.safetensors'))),
       access(join(root, 'build/libsiliconpace_pace.dylib'))]);
     if (this.aneDir) {
       await access(join(this.aneDir, 'encoder-m3500.mlmodelc'));

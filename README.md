@@ -1,12 +1,25 @@
 # SiliconPace
 
-SiliconPace 在 Apple Silicon Mac 上本地处理语音。两个应用可以独立使用。
+SiliconPace 在 Apple Silicon Mac 上本地处理语音。可在原生 Mac 应用里完成转录和合成，也可单独使用命令行或 HTTP 接口。
 
+- [SiliconPace for Mac](#siliconpace-for-mac) 支持拖放文件和文字、管理模型与本地服务、切换资源档位。
 - [PaceTranscribe](#pacetranscribe) 使用 Cohere Transcribe 2 将录音转为文字。
 - [PaceSpeech](#pacespeech) 使用 Ming-3.0-tts-0.5B Dense 将文字合成为语音。
 - [PaceAPI](#paceapi) 在一台 Mac 上提供两款应用共用的网页和 HTTP 接口。
 
 两款应用都支持 `--pace eco|balanced|max`。默认 `balanced` 在前台应用繁忙或检测到内存带宽争用时，让出一部分 GPU 和 CPU 时间。`eco` 平时也留出余量，`max` 优先当前任务。三档都会响应严重热压力。查看 `run.json` 中的 `pace` 了解退让原因和实际采样。详见[架构与预算策略](docs/ARCHITECTURE.md)。
+
+## SiliconPace for Mac
+
+在 Apple Silicon Mac 上准备 Xcode、CMake 3.22+、Python 3.10+、`uv`、Node.js 22+、npm 和支持 `fd:` 的 FFmpeg。在仓库根目录执行以下命令。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target siliconpace_mac --parallel 4
+open build/SiliconPace.app
+```
+
+首次打开可选择下载转录或合成模型。拖入音视频即可转录，拖入一段文字或文稿即可合成。右上角切换节能、均衡和全速。需要为其他客户端提供接口时，在「本地服务」启动 PaceAPI。详见[使用、存储和构建说明](docs/MACOS.md)。
 
 ## PaceTranscribe
 

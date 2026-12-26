@@ -185,11 +185,15 @@ async function main() {
     port: { type: 'string', default: '8765' },
     'key-file': { type: 'string', default: join(homedir(), '.config/siliconpace/api.key') },
     'ane-model-dir': { type: 'string' },
+    'asr-model': { type: 'string' },
+    'speech-model': { type: 'string' },
+    'speech-precision': { type: 'string', default: 'q8' },
     pace: { type: 'string', default: 'balanced' },
     'batch-size': { type: 'string', default: 'auto' },
   } });
   if (values.help) {
     console.log('PaceAPI [--host IP] [--port PORT] [--key-file FILE] [--ane-model-dir DIR]\n' +
+      '        [--asr-model FILE] [--speech-model DIR] [--speech-precision q8|q4]\n' +
       '        [--pace eco|balanced|max] [--batch-size auto|1|2|4] [--check]');
     return;
   }
@@ -202,7 +206,10 @@ async function main() {
   if (!['eco', 'balanced', 'max'].includes(pace) || !['auto', '1', '2', '4'].includes(batchSize)) {
     throw new Error('Invalid --pace or --batch-size.');
   }
-  const engines = new Engines({ pace, batchSize, aneDir });
+  const precision = values['speech-precision'];
+  if (!['q8', 'q4'].includes(precision)) throw new Error('Invalid --speech-precision.');
+  const engines = new Engines({ pace, batchSize, aneDir, precision,
+    asrModel: values['asr-model'], speechModel: values['speech-model'] });
   await engines.check();
   const protocols = execFileSync('ffmpeg', ['-hide_banner', '-protocols'], { encoding: 'utf8' });
   if (!/^\s*fd\s*$/m.test(protocols)) throw new Error('FFmpeg needs the fd input protocol.');

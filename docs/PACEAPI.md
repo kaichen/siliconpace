@@ -4,6 +4,8 @@ PaceAPI 在一台 Apple Silicon Mac 上提供语音合成与录音转录。浏�
 
 ## 启动
 
+使用 [SiliconPace for Mac](MACOS.md) 时，可在「本地服务」选择监听地址和端口，启动后拷贝地址和密钥。应用有独立的模型目录与密钥。以下命令适用于单独运行的服务。
+
 准备 Node.js 22+、支持 `fd:` 输入协议的 FFmpeg、CMake、Xcode 命令行工具和 `uv`。按 [PaceTranscribe 说明](../README.md#pacetranscribe) 将 Full Q8_0 权重放到 `models/cohere-transcribe-2-q8_0.gguf`。在仓库根目录执行以下命令。
 
 ```sh
@@ -15,6 +17,8 @@ npm test --prefix apps/paceapi
 node apps/paceapi/server.mjs --check
 node apps/paceapi/server.mjs
 ```
+
+命令行可通过 `--asr-model <GGUF 文件>`、`--speech-model <Ming 模型目录>` 和 `--speech-precision q8|q4` 指定已下载的权重。默认使用 Full Q8_0 和 Ming Q8。
 
 首次准备时下载 [Ming 预量化 Q8 包](PACESPEECH.md#首次准备)。已有本地 Q8 缓存和原件的用户可跳过此步。首次启动服务时自动生成 `~/.config/siliconpace/api.key`，权限为 `0600`，重启后继续使用。可通过 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不将密钥写入浏览器存储。
 

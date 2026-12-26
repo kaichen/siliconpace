@@ -52,7 +52,7 @@ def verify(path: Path, expected: str) -> None:
         raise ValueError(f"SHA-256 mismatch for {path}, expected {expected}")
 
 
-def fetch(directory: Path, verify_only: bool = False, *, packed: str | None = None) -> None:
+def manifest(packed: str | None = None) -> tuple[dict[str, str], str]:
     files, base = SHA256, BASE_URL
     if packed is not None:
         if packed not in PACKED_SHA256:
@@ -62,6 +62,11 @@ def fetch(directory: Path, verify_only: bool = False, *, packed: str | None = No
                  if name not in ("campplus.onnx", "config.json", "model.safetensors")}
         files.update(PACKED_SHA256[packed])
         base = f"https://hf-mirror.com/{PACKED_REPO}/resolve/{PACKED_REVISION}/{packed}"
+    return files, base
+
+
+def fetch(directory: Path, verify_only: bool = False, *, packed: str | None = None) -> None:
+    files, base = manifest(packed)
     if not verify_only:
         directory.mkdir(parents=True, exist_ok=True)
     for name, expected in files.items():

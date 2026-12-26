@@ -71,6 +71,14 @@ add_custom_target(pacespeech ALL
             "${CMAKE_CURRENT_BINARY_DIR}/pacespeech"
     VERBATIM)
 
+# Native app packaging is opt-in. Runtime dependencies and models stay out of Git.
+add_custom_target(siliconpace_mac
+    DEPENDS pacetranscribe siliconpace_pace
+    COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/apps/macos/Tools/build.py"
+            "${CMAKE_CURRENT_BINARY_DIR}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    USES_TERMINAL VERBATIM)
+
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
