@@ -10,6 +10,9 @@ third_party/
 *.gguf
 *.safetensors
 *.onnx
+*.wpack
+*.mlmodel
+*.metalarc
 *.wav
 *.mp4
 *.m4a

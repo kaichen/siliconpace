@@ -12,7 +12,7 @@ cmake --build build --target pacespeech
 build/pacespeech prepare
 ```
 
-构建只生成启动器和 GPU 功耗采集库。首次 `prepare` 使用 [uv.lock](../apps/pacespeech/uv.lock) 安装独立的 Python 3.12 环境，然后通过 [hf-mirror 上的固定版本](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 获取模型。程序逐个校验 [10 个文件的 SHA-256](../scripts/fetch_ming_tts.py)，校验通过才发布文件。遇到同名但校验失败的文件会停止并保留原件。
+构建生成启动器和共享采样库 `libsiliconpace_pace.dylib`。首次 `prepare` 使用 [uv.lock](../apps/pacespeech/uv.lock) 安装独立的 Python 3.12 环境，然后通过 [hf-mirror 上的固定版本](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 获取模型。程序逐个校验 [10 个文件的 SHA-256](../scripts/fetch_ming_tts.py)，校验通过才发布文件。遇到同名但校验失败的文件会停止并保留原件。
 
 | 位置 | 内容 |
 | --- | --- |
@@ -59,7 +59,11 @@ build/pacespeech synthesize --input story.txt -l zh --precision q4 \
 
 混合 Q4 保留文本主干首尾各两层、文本嵌入和扩散模块的 Q8 精度。首次打包时，对音频解码器每个候选矩阵均匀抽取至多 128 行，计算 Q4 重建均方误差。在形状和用途相同的矩阵中，误差最大的四个保留 Q8。后续从打包后的矩阵宽度恢复分配方案。`weights.vae_q8_layers` 记录选中的层号。
 
-CPU 根据文本长度、每批耗时和可用的 GPU 功耗数据选择并发度。调度器在正常合成中学习，以每秒合成的语音量除以 GPU 功率的平方根作为比较指标。设备、精度、量化布局、扩散步数和编译设置区分缓存。首次从单段或双段开始，根据实际收益尝试四段并发。长度差异大时可单独处理。无需预跑 benchmark。
+CPU 根据文本长度、每批耗时和可用的 GPU 功耗数据选择并发度。调度器在正常合成中学习，以每秒合成的语音量除以 GPU 功率的平方根作为比较指标。设备、精度、量化布局、扩散步数、编译设置和 `--pace` 区分缓存。首次从单段或双段开始，根据实际收益尝试四段并发。长度差异大时可单独处理。无需预跑 benchmark。
+
+合成支持 `--pace eco|balanced|max`。默认 `balanced`，触发退让时自动批次降到单段。`eco` 常态最多两段，压力下单段。`max` 保留自动选择的并发度，严重热压力下仍退让。手动指定 `--batch-size` 会保留批次设置。所有模式在语音特征生成的同步点检查[共享预算](ARCHITECTURE.md#退让与恢复)，调度器跳过压力期间的批次学习。
+
+`run.json` 中 `pace` 汇总实际采样和等待时间。`gpu_joules_estimate` 使用整机 GPU 平均功率与生成时长估计，采样不足时为 `null`。
 
 每段独立处理提示词，生成阶段合并 KV 缓存，各段使用独立的随机序列，完成的行立即退出批次。程序按原顺序解码并写入 WAV。达到上下文上限仍未正常停止时，会拆分相应片段重试。空音频、静音片段或非有限采样会中止合成并清理临时输出。
 

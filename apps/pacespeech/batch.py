@@ -66,6 +66,8 @@ def generate_batch(
             complete[row] = stopped and step > 3
             if not complete[row] and step + 1 < budgets[row]:
                 keep.append(i)
+        if runtime.checkpoint:
+            runtime.checkpoint()
         if not keep:
             break
         if len(keep) != len(rows):

@@ -2,7 +2,7 @@
 set -eu
 app="$(dirname "$(realpath "$0")")"
 export PYTHONPATH="$(cd "$app/../.." && pwd)"
-export PACESPEECH_POWER_LIB="$(dirname "$0")/pacespeech_power.so"
+export SILICONPACE_PACE_LIB="$(dirname "$0")/libsiliconpace_pace.dylib"
 # Help and verification must also work before installing the MLX environment.
 if [ "$#" -eq 0 ]; then set -- --help; fi
 for arg in "$@"; do

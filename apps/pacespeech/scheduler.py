@@ -1,27 +1,11 @@
 """Learn the cost of batching real fragments for this device and weight layout."""
 
-import ctypes
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 import tempfile
-
-
-def gpu_meter():
-    """Return a machine-wide GPU power sampler, or a timing-only fallback."""
-    path = os.environ.get("PACESPEECH_POWER_LIB")
-    if path:
-        try:
-            poll = ctypes.CDLL(path).pacespeech_gpu_watts
-            poll.argtypes = []
-            poll.restype = ctypes.c_double
-            return poll
-        except (OSError, AttributeError):
-            pass
-    return lambda: 0.0
 
 
 def speech_units(text: str) -> int:
@@ -32,8 +16,9 @@ def speech_units(text: str) -> int:
 class BatchPlanner:
     WIDTHS = (1, 2, 4)
 
-    def __init__(self, cache_dir: Path, *, device: str, model: dict, steps: int, compiled: bool):
-        identity = [2, device, model["precision"], model["weight_bytes"],
+    def __init__(self, cache_dir: Path, *, device: str, model: dict, steps: int, compiled: bool,
+                 pace: str = "balanced"):
+        identity = [3, pace, device, model["precision"], model["weight_bytes"],
                     model["quantized_layers"], steps, compiled]
         if model.get("vae_q8_layers"):
             identity.append(model["vae_q8_layers"])

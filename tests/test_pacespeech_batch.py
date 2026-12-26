@@ -43,6 +43,7 @@ class TestMingBatch(unittest.TestCase):
     def setUp(self):
         self.enterContext(mx.stream(mx.cpu))
         self.runtime = SimpleNamespace(
+            checkpoint=Mock(),
             model=TinyModel(), generate_fragment=Mock(return_value=np.array([-1])),
             decode=lambda parts: np.asarray(mx.concatenate(parts, axis=1)).ravel(),
         )
@@ -54,6 +55,7 @@ class TestMingBatch(unittest.TestCase):
         for wave, start in zip(waves, [1, 4, 2]):
             np.testing.assert_array_equal(wave, np.arange(start, 9))
         self.assertEqual(self.runtime.model.sizes[-3:], [2, 2, 1])
+        self.assertEqual(self.runtime.checkpoint.call_count, len(waves[0]))
         self.runtime.generate_fragment.assert_not_called()
 
     def test_only_retry_unfinished_row(self):

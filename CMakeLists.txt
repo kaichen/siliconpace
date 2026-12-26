@@ -16,6 +16,7 @@ set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_library(FOUNDATION Foundation REQUIRED)
+find_library(APPKIT AppKit REQUIRED)
 find_library(METAL Metal REQUIRED)
 find_library(ACCELERATE Accelerate REQUIRED)
 find_library(COREML CoreML REQUIRED)
@@ -36,28 +37,35 @@ add_custom_command(OUTPUT "${COREML_HEADER}"
     DEPENDS ${COREML_FILES} cmake/embed-coreml.py
     VERBATIM)
 
+# One implementation for the standalone CLI and the ctypes library.
+add_library(pace_objects OBJECT src/pace/pace.mm)
+target_include_directories(pace_objects PRIVATE src include)
+target_compile_options(pace_objects PRIVATE -fobjc-arc -fvisibility=hidden -Wall -Wextra)
+add_library(siliconpace_pace SHARED $<TARGET_OBJECTS:pace_objects>)
+# Use CMake's C++ shared-library rule to emit an @rpath install name.
+set_target_properties(siliconpace_pace PROPERTIES LINKER_LANGUAGE CXX)
+target_include_directories(siliconpace_pace PUBLIC include)
+target_link_libraries(siliconpace_pace PRIVATE ${FOUNDATION} ${APPKIT})
+
 add_library(siliconpace_core STATIC
+    $<TARGET_OBJECTS:pace_objects>
     src/model/gguf.cpp src/model/cohere.cpp src/model/tokenizer.cpp
     src/audio/pcm.mm src/audio/chunker.cpp src/audio/mel.mm
     src/metal/device.mm src/metal/pipelines.mm src/metal/arena.mm
     src/metal/encoder.mm src/metal/decoder.mm src/ane/encoder.mm src/ane/package.mm
     src/output/writers.cpp src/bench/counters.mm src/engine.mm "${EMBEDDED}" "${COREML_HEADER}")
 target_compile_definitions(siliconpace_core PRIVATE ACCELERATE_NEW_LAPACK)
-target_include_directories(siliconpace_core PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(siliconpace_core PUBLIC src include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_options(siliconpace_core PUBLIC $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
     PRIVATE -Wall -Wextra -ffp-contract=off $<$<CONFIG:Release>:-O3>)
-target_link_libraries(siliconpace_core PUBLIC ${FOUNDATION} ${METAL} ${ACCELERATE} ${COREML})
+target_link_libraries(siliconpace_core PUBLIC ${FOUNDATION} ${APPKIT} ${METAL} ${ACCELERATE} ${COREML})
 add_executable(pacetranscribe apps/pacetranscribe/main.cpp)
 target_link_libraries(pacetranscribe PRIVATE siliconpace_core)
 
 # Keep the speech runtime optional. The launcher resolves its source tree
 # and only prepares its isolated MLX environment when invoked.
-add_library(pacespeech_power MODULE EXCLUDE_FROM_ALL apps/pacespeech/power.cpp)
-target_include_directories(pacespeech_power PRIVATE src)
-target_link_libraries(pacespeech_power PRIVATE "-framework CoreFoundation")
-set_target_properties(pacespeech_power PROPERTIES PREFIX "" SUFFIX ".so")
 add_custom_target(pacespeech ALL
-    DEPENDS pacespeech_power
+    DEPENDS siliconpace_pace
     COMMAND "${CMAKE_COMMAND}" -E create_symlink
             "${CMAKE_CURRENT_SOURCE_DIR}/apps/pacespeech/launch"
             "${CMAKE_CURRENT_BINARY_DIR}/pacespeech"

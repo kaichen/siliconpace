@@ -19,6 +19,7 @@ public:
     bool full_production() const {return full_production_;}
     FullDecodeRoute full_decode() const {return full_decode_;}
     AnePacing* pacing() const {return pacing_;}
+    bool adaptive() const {return pacing_ && pacing_->adaptive();}
 private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
     unsigned hits_=0;
@@ -37,7 +38,7 @@ public:
     void commit();
     double wait() const;
     double finish(AnePacing::Stage stage=AnePacing::Stage::cross);
-    bool adaptive() const {return pipes_.pacing()!=nullptr;}
+    bool adaptive() const {return pipes_.adaptive();}
     bool full_model() const {return pipes_.full_model();}
     FullDecodeRoute full_decode() const {return pipes_.full_decode();}
 private:

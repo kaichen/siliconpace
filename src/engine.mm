@@ -100,8 +100,9 @@ void transcribe(const RunConfig& c) {
         if (c.bench) sample_memory("before_pipelines");
         const auto shader_start=Clock::now();
         const bool compact=c.profile=="compact";
-        AnePacing pacing;
-        Pipelines pipes(device,c.shader_cache,&model,c.nano_arena,c.materialize_logits,!compact,adaptive ? &pacing : nullptr);
+        const auto pace_mode=c.pace=="eco" ? SP_PACE_ECO : c.pace=="max" ? SP_PACE_MAX : SP_PACE_BALANCED;
+        AnePacing pacing(pace_mode,adaptive);
+        Pipelines pipes(device,c.shader_cache,&model,c.nano_arena,c.materialize_logits,!compact,&pacing);
         if (c.bench) sample_memory("pipelines");
         const auto shader_ms=milliseconds(shader_start);
         Weights weights(device,model.gguf);
@@ -170,6 +171,7 @@ void transcribe(const RunConfig& c) {
         std::optional<AneProfile> learned;
         double encoder_copy_ms=0;
         size_t host_queue_budget=0;
+        if (!mixed) pacing.start_meter();
         if (mixed) {
             const bool concurrent=c.ane==AneMode::concurrent || adaptive;
             const auto max_frames=AneEncoder::row_bucket;
@@ -193,9 +195,9 @@ void transcribe(const RunConfig& c) {
                     const auto settings=model_hash.value+"|"+std::to_string(c.ane_inflight)+"|"+
                         std::to_string(enc_limit)+"|"+std::to_string(batch_limit)+"|"+std::to_string(c.k_step)+"|"+
                         std::to_string(c.max_new_tokens)+"|"+std::to_string(c.materialize_logits)+"|"+
-                        std::to_string(c.bench_families);
+                        std::to_string(c.bench_families)+"|"+c.pace;
                     key.append(settings.data(),settings.size());
-                    constexpr std::string_view version="quant-v1";
+                    constexpr std::string_view version="pace-v2";
                     key.append(version.data(),version.size());
                     const auto shader=Pipelines::revision();
                     key.append(shader.data(),shader.size());
@@ -208,7 +210,7 @@ void transcribe(const RunConfig& c) {
             const auto* trace_path=app_env("ANE_ROUTE_LOG");
             const bool trace=c.bench || (trace_path && *trace_path);
             EncoderQueue jobs(quota,true,c.ane_inflight,
-                              {.metal_ms=type==WeightType::q3_k ? 360.0 : 305.0},!replay.empty(),pipes.pacing());
+                              {.metal_ms=type==WeightType::q3_k ? 360.0 : 305.0},!replay.empty(),adaptive ? &pacing : nullptr);
             size_t submitted=0,active=0;
             std::vector<ScheduleWindow> ane_windows,gpu_windows;
             std::mutex ane_stats;
@@ -250,7 +252,7 @@ void transcribe(const RunConfig& c) {
                             min_m=std::min(min_m,job->frames);max_m=std::max(max_m,job->frames);
                             min_t=std::min(min_t,job->rows);max_t=std::max(max_t,job->rows);
                             job->features.resize(size_t(job->frames)*model.mels);
-                            if (adaptive && replay.empty() && job->index<EncoderQueue::window) {
+                            if (adaptive && replay.empty() && job->index<EncoderQueue::window && !pacing.yielding()) {
                                 // The reader reuses its ring. Each task owns its samples.
                                 std::vector<int16_t> input(chunk->samples.begin(),chunk->samples.end());
                                 preparing.push_back(std::async(std::launch::async,[&mel,job,input=std::move(input)] {
@@ -260,10 +262,14 @@ void transcribe(const RunConfig& c) {
                                 }));
                                 publish(submitted==EncoderQueue::window ? 0 : 3);
                             } else {
+                                // Drain in order before moving from parallel to serial Mel.
+                                publish(0);
                                 const auto now=Clock::now();
                                 mel.compute(chunk->samples,job->features);
-                                mel_ms+=milliseconds(now);
+                                const auto elapsed=milliseconds(now);
+                                mel_ms+=elapsed;
                                 jobs.enqueue(std::move(job));
+                                pacing.yield_cpu(elapsed);
                             }
                         }
                         publish(0);
@@ -325,7 +331,7 @@ void transcribe(const RunConfig& c) {
                     run_request(0);
                 }
             });
-            if (adaptive && replay.empty()) pacing.start_meter();
+            if (replay.empty()) pacing.start_meter();
             auto encode_pack=[&](const std::vector<EncoderQueue::Job>& selected) {
                 const auto upload=Clock::now();
                 uint32_t total=0;
@@ -480,6 +486,7 @@ void transcribe(const RunConfig& c) {
                 ane_busy_ms+=std::chrono::duration<double,std::milli>(end-begin).count();
             if (!unioned.empty()) ane_service_ms=since_start(unioned.back().second)-since_start(unioned.front().first);
             if (profile_store && !ane_fallbacks && pacing.samples>=4 && pacing.encoded_rows &&
+                pacing.stats.pressured*10<=pacing.stats.samples &&
                 pacing.decoded && !unioned.empty() && last_decode>unioned.back().second)
                 learned=pacing.profile(since_start(last_decode)-since_start(unioned.back().second));
             if (trace) {
@@ -716,7 +723,7 @@ void transcribe(const RunConfig& c) {
                         auto [prepared,elapsed]=pending.valid() ? pending.get() : make_features(first);
                         mel_ms+=elapsed;
                         mel_wait_ms+=milliseconds(tick);
-                        if (first+enc_limit<jobs.size())
+                        if (first+enc_limit<jobs.size() && !pacing.yielding())
                             pending=std::async(std::launch::async,make_features,first+enc_limit);
                         for (size_t i=0;i<group.size();++i) {
                             const auto& job=group[i];
@@ -928,6 +935,10 @@ void transcribe(const RunConfig& c) {
         json<<",\n  \"encoder_pack_counts\":[";
         for(size_t i=0;i<encoder_packs.size();++i) json<<(i?",":"")<<encoder_packs[i];
         json<<"],\"queued_encoder_rows_peak\":"<<queued_rows_peak;
+        json<<",\n  \"pace\":{\"mode\":"<<json_string(c.pace)<<",\"wait_ms\":"<<pacing.wait_ms;
+        json<<",\"cpu_wait_ms\":"<<pacing.cpu_wait_ms;
+        pacing.stats.write(json);
+        json<<'}';
         if (adaptive) {
             json<<",\n  \"ane_pacing\":{\"samples\":"<<pacing.samples<<",\"wait_ms\":"<<pacing.wait_ms;
             if (pacing.power_samples) json<<",\"gpu_power_samples\":"<<pacing.power_samples;

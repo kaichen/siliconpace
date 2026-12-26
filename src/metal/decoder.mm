@@ -150,7 +150,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
                          std::span<float> prefill_logits,const GpuWindow& observe_gpu) const {
     const uint32_t context=std::min(m_.max_ctx,m_.max_length);
     const uint32_t batch=uint32_t(cross.size());
-    if (!batch || batch>(pipes_.pacing() ? 64u : 32u) || prompt.empty() || prompt.size()>=context || k_step<1 || k_step>16)
+    if (!batch || batch>(pipes_.adaptive() ? 64u : 32u) || prompt.empty() || prompt.size()>=context || k_step<1 || k_step>16)
         throw std::runtime_error("invalid decoder slots, prompt or K-step");
     const uint32_t pre=uint32_t(prompt.size());
     const auto limit=max_new_tokens ? std::min(context-pre,max_new_tokens) : context-pre;
@@ -393,23 +393,25 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             const auto scratch=work_for(uint32_t(active.size()),uint32_t(active.size()));
             // Keep admission and EOS checks at the normal wave boundary.
             // Give power feedback a chance to pace a long dense wave.
-            const uint32_t stride=pipes_.pacing() && active.size()>=32 ? (active.size()>=48 ? 2 : 4) : wave;
             const double wave_start=gpu_ms;
-            for (uint32_t first=0;first<wave;first+=stride) {
+            for (uint32_t first=0;first<wave;) {
+                auto* pace=pipes_.pacing();
+                const uint32_t stride=pace ? pace->decode_slice(wave-first,active.size()) : wave;
                 Commands cmd(device_,pipes_,active.size()==batch && wave==k_step ? "generation_full" : "generation_partial");
-                for (uint32_t j=first;j<std::min(first+stride,wave);++j) step(cmd,scratch,uint32_t(active.size()),false);
+                for (uint32_t j=0;j<stride;++j) step(cmd,scratch,uint32_t(active.size()),false);
+                first+=stride;
                 const auto submitted=std::chrono::steady_clock::now();
                 gpu_ms+=cmd.finish(AnePacing::Stage::decode);
                 if (observe_gpu) observe_gpu(submitted,std::chrono::steady_clock::now());
             }
             sample_residency();
             arena.rewind(mark);
-            if (Counters::current || pipes_.pacing()) {
+            if (Counters::current || pipes_.adaptive()) {
                 uint32_t after=0;
                 for (const auto slot:active) after+=state[slot].decisions;
                 if (auto* counts=Counters::current)
                     counts->wave(uint32_t(active.size()),wave,after-before,uint32_t(active.size()));
-                if (auto* pace=pipes_.pacing()) pace->wave(after-before,wave,gpu_ms-wave_start);
+                if (pipes_.adaptive()) pipes_.pacing()->wave(after-before,wave,gpu_ms-wave_start);
             }
             // Complete at this wave boundary before asking the provider to refill.
             for (const auto slot:active) {

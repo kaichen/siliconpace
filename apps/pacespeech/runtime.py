@@ -77,6 +77,7 @@ class MingRuntime:
             raise ValueError("Expected a Ming-3.0 Dense model")
         self.model = model
         self.sample_rate = model.sample_rate
+        self.checkpoint = None
 
     def decode(self, latents: list[mx.array]) -> np.ndarray:
         wave, _, _ = self.model.audio.decode(
@@ -127,6 +128,8 @@ class MingRuntime:
                 text=fragment, flow_steps=steps, **prompt
             ):
                 latents.append(patch)
+                if self.checkpoint:
+                    self.checkpoint()
                 if stopped:
                     yield self.decode(latents)
                     break

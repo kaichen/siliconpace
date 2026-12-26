@@ -1,5 +1,6 @@
 #pragma once
-#include "ane/gpu_power.hpp"
+#include "pace/metrics.hpp"
+#include <memory>
 #include "ane/profile.hpp"
 #include "model/cohere.hpp"
 #include <algorithm>
@@ -35,6 +36,30 @@ class AnePacing {
     using Millis=std::chrono::duration<double,std::milli>;
 public:
     enum class Stage {cross,encode,decode};
+    explicit AnePacing(sp_pace_mode mode=SP_PACE_BALANCED,bool adaptive=true)
+        : mode_(mode),adaptive_(adaptive),budget_scale_(sp_pace_budget(mode,0)) {}
+    bool adaptive() const {return adaptive_;}
+    bool yielding() const {return budget_scale_.load()<1.;}
+    // Only the serial Mel producer calls this, after publishing its result.
+    void yield_cpu(double work_ms) {
+        const double scale=budget_scale_.load();
+        if (scale>=1) return;
+        const auto start=Clock::now();
+        std::this_thread::sleep_for(Millis(work_ms*(1/scale-1)));
+        cpu_wait_ms+=Millis(Clock::now()-start).count();
+    }
+    // Keep logical waves intact. Re-evaluate after each physical Metal submit.
+    uint32_t decode_slice(uint32_t remaining,size_t slots) {
+        uint32_t n=remaining;
+        if (adaptive_ && slots>=32) n=std::min(n,slots>=48 ? 2u : 4u);
+        if (yielding()) n=std::min(n,slots>=32 || budget_scale_.load()<.8 ? 2u : 4u);
+        if (mode_!=SP_PACE_MAX && busy_>.35 && active_power_>0) {
+            const double ratio=watts_/(busy_*active_power_);
+            if (ratio>1.25) n=std::min(n,ratio>1.5 ? 2u : 4u);
+        }
+        ++stats.slices[n];
+        return n;
+    }
 
     void configure_traffic(const Cohere& model) {
         MatrixTraffic enc,dec;
@@ -130,9 +155,13 @@ public:
     }
     // The submitter owns the meter. Charge the cost of a sample against the
     // normal gap before the next command, never against its GPU duration.
-    void start_meter() {
-        meter_.poll();
-        sampled_=Clock::now();
+    void start_meter() {meter_.reset(sp_pace_create());}
+    void observe_sample(const sp_pace_sample& sample) {
+        stats.observe(sample);
+        budget_scale_.store(sp_pace_budget(mode_,sample.pressure));
+        // Machine-wide watts during external GFX work would inflate our envelope.
+        observe_power(sample.pressure&SP_PACE_GPU_DCS ? -1. : sample.gpu_watts,
+                      sample.own_gpu_fraction,sample.interval_s*1000.);
     }
     void observe_power(double watts,double busy,double elapsed_ms) {
         if (!(watts>0 && std::isfinite(watts) && elapsed_ms>0 && busy>0)) {
@@ -150,7 +179,8 @@ public:
         ++power_samples;
     }
     double watts() const {return watts_;}
-    double duty(Stage stage) const {
+    double duty(Stage stage) const {return budget_scale_.load()*overlap_duty(stage);}
+    double overlap_duty(Stage stage) const {
         if (stage==Stage::cross || !active_.load()) return 1;
         const double target=stage==Stage::encode ? encode_ : decode_;
         const double loss=slowdown_.load();
@@ -172,8 +202,8 @@ public:
         overrun_=0;
         // Cross refills can spend much of the gap mapping new cache pages.
         // Carry unpaid time to the next command, without crediting GPU work.
-        if (stage==Stage::cross) carried_=std::max(0.,left);
-        else if (left>0 && active_.load()) {
+        if (stage==Stage::cross && !yielding()) carried_=std::max(0.,left);
+        else if (left>0 && (active_.load() || yielding())) {
             std::this_thread::sleep_for(Millis(left));
             const double slept=Millis(Clock::now()-now).count();
             wait_ms+=slept;
@@ -183,27 +213,28 @@ public:
     }
     void completed(Stage stage,double gpu_ms) {
         finished_=Clock::now();
-        windows.emplace_back(submitted_,finished_);
+        if (adaptive_) windows.emplace_back(submitted_,finished_);
         if (stage==Stage::decode) decoded_ms+=gpu_ms;
-        if (sampled_!=Time{}) {
+        if (meter_) {
             active_ms_+=gpu_ms;
-            const double elapsed=Millis(finished_-sampled_).count();
-            if (meter_.due(finished_)) {
-                const auto sample=meter_.poll(finished_);
-                observe_power(sample.value_or(0.),active_ms_/elapsed,elapsed);
+            sp_pace_sample sample;
+            if (sp_pace_read(meter_.get(),active_ms_/1000.,&sample)) {
+                observe_sample(sample);
                 active_ms_=0;
-                sampled_=finished_;
             }
         }
         const double host=std::max(0.,Millis(finished_-submitted_).count()-gpu_ms);
-        const double share=duty(stage);
-        if (share<1) (stage==Stage::encode ? encode_share_ : decode_share_).add(gpu_ms,share);
+        // Do not train the next run on intentional foreground or eco backoff.
+        const double normal=overlap_duty(stage);
+        if (normal<1) (stage==Stage::encode ? encode_share_ : decode_share_).add(gpu_ms,normal);
+        const double share=normal*budget_scale_.load();
         budget_=std::max(0.,gpu_ms*(1/share-1)+carried_-host);
         carried_=0;
     }
 
+    PaceStats stats;
     std::vector<std::pair<Time,Time>> windows;
-    double wait_ms=0,encoded_ms=0,decoded_ms=0;
+    double wait_ms=0,cpu_wait_ms=0,encoded_ms=0,decoded_ms=0;
     size_t encoded=0,encoded_rows=0,decoded=0,admitted=0;
     size_t samples=0,power_samples=0;
 private:
@@ -246,8 +277,10 @@ private:
     size_t encoder_bytes_=0,decoder_bytes_=0;
     size_t issued_=0,finished_decisions_=0,longest_=0,encode_intervals_=0,decode_intervals_=0;
     double baseline_=0,while_encoding_=0,while_decoding_=0,step_ms_=0,active_power_=0;
-    GpuPower meter_;
-    Time sampled_{};
+    const sp_pace_mode mode_;
+    const bool adaptive_;
+    std::atomic<double> budget_scale_;
+    std::unique_ptr<sp_pace_meter,decltype(&sp_pace_destroy)> meter_{nullptr,&sp_pace_destroy};
     double watts_=0,busy_=0,active_ms_=0;
     Time last_{},older_{},submitted_{},finished_{};
     double mean_=0,smoothed_=0,budget_=0,overrun_=0,carried_=0;

@@ -12,6 +12,7 @@ void usage(std::ostream& out) {
        <<"pacetranscribe transcribe --model FILE --input FILE --output-dir DIR [options]\n"
        <<"  -l, --language CODE|auto  --transcript-mode MODE  --source-url URL\n"
        <<"  --profile compact|throughput  --enc-batch N  --dec-batch N  --k-step 1..16\n"
+       <<"  --pace eco|balanced|max  GPU/CPU budget (default balanced, always honors thermal pressure)\n"
        <<"  --nano-arena b4|b8  (Nano models, compact profile)\n"
        <<"  --max-new-tokens N  --align none  --ane|--no-ane|--ane-encoder-only  --ane-model-dir DIR  --ane-inflight 1|2\n"
        <<"  --ane-adaptive  Full Q8_0/Q4_0/Q3_K throughput, online ANE/Metal scheduling (10 encoder, 64 decoder, 2 ANE requests)\n"
@@ -60,6 +61,7 @@ int main(int argc,char** argv) {
             else if (arg=="--transcript-mode") c.mode=value();
             else if (arg=="--source-url") c.source=value();
             else if (arg=="--profile") c.profile=value();
+            else if (arg=="--pace") c.pace=value();
             else if (arg=="--shader-cache") c.shader_cache=value();
             else if (arg=="--enc-batch") {c.enc_batch=number(value(),arg,1,1024);explicit_encoder=true;}
             else if (arg=="--dec-batch") c.dec_batch=number(value(),arg,1,1024);
@@ -93,6 +95,8 @@ int main(int argc,char** argv) {
         }
         if (c.model.empty() || c.input.empty() || c.output.empty())
             throw std::runtime_error("--model, --input and --output-dir are required");
+        if (c.pace!="eco" && c.pace!="balanced" && c.pace!="max")
+            throw std::runtime_error("--pace requires eco, balanced or max");
         if (c.profile!="compact" && c.profile!="throughput")
             throw std::runtime_error("--profile requires compact or throughput");
         if (!c.source.empty() && !c.source.starts_with("https://") && !c.source.starts_with("http://"))

@@ -5,6 +5,8 @@ SiliconPace 在 Apple Silicon Mac 上本地处理语音。两个应用可以独�
 - [PaceTranscribe](#pacetranscribe) 使用 Cohere Transcribe 2 将录音转为文字。
 - [PaceSpeech](#pacespeech) 使用 Ming-3.0-tts-0.5B Dense 将文字合成为语音。
 
+两款应用都支持 `--pace eco|balanced|max`。默认 `balanced` 在前台应用繁忙或检测到内存带宽争用时，让出一部分 GPU 和 CPU 时间。`eco` 平时也留出余量，`max` 优先当前任务。三档都会响应严重热压力。查看 `run.json` 中的 `pace` 了解退让原因和实际采样。详见[架构与预算策略](docs/ARCHITECTURE.md)。
+
 ## PaceTranscribe
 
 `pacetranscribe` 支持 Full 和 Nano 模型。默认由 Metal 完成编码和解码。处理长录音时，Full 模型还可以让 Apple Neural Engine（ANE）与 GPU 并行编码。CPU 根据模型的量化布局和当前处理速度分配片段，无需预先跑 benchmark。
@@ -44,7 +46,7 @@ build/pacetranscribe transcribe \
 build/pacetranscribe transcribe \
   --model models/cohere-transcribe-2-q8_0.gguf \
   --input data/input.wav -l zh --transcript-mode verbatim \
-  --profile throughput --ane-adaptive --output-dir runs/hybrid
+  --profile throughput --ane-adaptive --pace balanced --output-dir runs/hybrid
 ```
 
 首次缺少匹配的编码器时，PaceTranscribe 先用 Metal 完成本次转录，同时在后台从本地 GGUF 导出、编译并预加载 Core ML 包。准备通常需要几分钟，首次安装导出依赖可能需要联网。下次转录直接加载已完成的包，无需启动 Python 或 uv。
@@ -60,7 +62,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target pacespeech
 build/pacespeech prepare
 build/pacespeech synthesize --text '早上好，今天的阳光很好，我们一起去公园散步吧。' \
-  -l zh --voice 灵小柔 --output-dir runs/speech-demo
+  -l zh --voice 灵小柔 --pace balanced --output-dir runs/speech-demo
 ```
 
 首次 `prepare` 通过 [hf-mirror](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 获取固定版本，校验 SHA-256 并在本机生成 Q8 缓存。之后可离线合成。使用 `--precision bf16` 对照原精度，或用 `--precision q4` 启用混合 4/8 位量化。程序根据实际生成耗时和可用的 GPU 功耗数据选择批大小。

@@ -37,6 +37,8 @@ def arguments(argv):
     generate.add_argument("-l", "--language", choices=LANGUAGES, default="auto")
     generate.add_argument("--steps", type=int, default=10, help="diffusion steps per patch (default 10)")
     generate.add_argument("--seed", type=int, default=42)
+    generate.add_argument("--pace", choices=("eco", "balanced", "max"), default="balanced",
+                          help="GPU/CPU budget (default balanced, always honors thermal pressure)")
     generate.add_argument("--batch-size", choices=("auto", "1", "2", "4"), default="auto",
                           help="adaptive fragment scheduling (default) or fixed concurrency")
     generate.add_argument("--no-fast-flow", action="store_true", help="use uncompiled MLX denoising")
@@ -71,7 +73,8 @@ def render(args, text, model, info, directory):
     from .batch import generate_batch
     from .fast_flow import install_fast_flow
     from .runtime import MingRuntime, prepare_prompt, split_text
-    from .scheduler import BatchPlanner, gpu_meter
+    from .pace import Pace
+    from .scheduler import BatchPlanner
 
     runtime = MingRuntime(model)
     voice = args.voice if args.instruct is not None or args.voice is not None else choose_voice(text, args.language)
@@ -80,23 +83,29 @@ def render(args, text, model, info, directory):
     compiled = not args.no_fast_flow and install_fast_flow(model)
     device = mx.device_info()["device_name"]
     adaptive = args.batch_size == "auto"
-    planner = BatchPlanner(args.cache_dir, device=device, model=info, steps=args.steps, compiled=compiled)
-    poll = gpu_meter()
-    poll()
-    start = perf_counter()
+    planner = BatchPlanner(args.cache_dir, device=device, model=info, steps=args.steps,
+                           compiled=compiled, pace=args.pace)
     timings = []
     clipped = samples = cursor = 0
     peak = 0.0
-    with wave.open(str(directory / "speech.wav"), "wb") as out:
+    with Pace(args.pace) as pace, wave.open(str(directory / "speech.wav"), "wb") as out:
+        start = perf_counter()
+        runtime.checkpoint = pace.checkpoint
         out.setparams((1, 2, runtime.sample_rate, 0, "NONE", "not compressed"))
         while cursor < len(fragments):
-            pending = fragments[cursor:cursor + BatchPlanner.WIDTHS[-1]]
+            limit = pace.limit() if adaptive else BatchPlanner.WIDTHS[-1]
+            pending = fragments[cursor:cursor + limit]
             width = planner.choose(pending, args.batch_size)
             seeds = [(args.seed + i) % 2**32 for i in range(cursor, cursor + width)]
+            energy, measured = pace.power()
+            learn = adaptive and not pace.pressure
+            pressured = pace.pressured
             tick = perf_counter()
             parts = generate_batch(runtime, pending[:width], prompt=prompt, seeds=seeds, steps=args.steps)
             elapsed = perf_counter() - tick
-            watts = poll()
+            pace.poll()
+            joules, seconds = pace.power()
+            watts = (joules - energy) / (seconds - measured) if seconds > measured else None
             if len(parts) != width:
                 raise RuntimeError("Ming returned an incomplete batch")
             lengths = []
@@ -112,13 +121,14 @@ def render(args, text, model, info, directory):
                 if not pcm.any():
                     raise RuntimeError(f"Silent audio at fragment {index + 1}")
                 out.writeframesraw(pcm.tobytes())
-            if adaptive:
-                planner.observe(width, elapsed, max(lengths) / runtime.sample_rate, watts)
+            if learn and pace.pressured == pressured:
+                planner.observe(width, elapsed, max(lengths) / runtime.sample_rate, watts or 0.)
             timings.append(dict(first_fragment=cursor, width=width, seconds=elapsed,
-                                gpu_watts=watts or None, samples=lengths))
+                                gpu_watts=watts, samples=lengths))
             cursor += width
 
-    generation = perf_counter() - start
+        generation = perf_counter() - start
+    joules, seconds = pace.power()
     duration = samples / runtime.sample_rate
     if adaptive:
         planner.save()
@@ -131,8 +141,8 @@ def render(args, text, model, info, directory):
         "sample_rate": runtime.sample_rate, "samples": samples, "audio_s": duration,
         "peak": peak, "clipped_samples": clipped, "peak_mlx_bytes": mx.get_peak_memory(),
         "generation_s": generation, "rtf": generation / duration,
-        "gpu_joules_estimate": sum(t["gpu_watts"] * t["seconds"] for t in timings)
-        if all(t["gpu_watts"] for t in timings) else None,
+        "pace": pace.report(),
+        "gpu_joules_estimate": joules / seconds * generation if seconds else None,
     }
 
 

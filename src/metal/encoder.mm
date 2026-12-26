@@ -102,9 +102,10 @@ double Encoder::run_batch(Arena& arena,std::span<const Input> inputs,Buffer x,si
         gpu_ms+=buffer->finish(AnePacing::Stage::encode);
         buffer.emplace(device_,pipes_,diagnostic);
     };
-    const bool split=pipes_.pacing() && inputs.size()>=4;
+    const auto paced=[&] {return pipes_.adaptive() || (pipes_.pacing() && pipes_.pacing()->yielding());};
+    const bool split=paced() && inputs.size()>=4;
     for (size_t block=0;block<m_.encoder.size();++block) {
-        if (pipes_.pacing() && block) submit();
+        if (block && paced()) submit();
         const auto& l=m_.encoder[block];
         auto ff=[&](const FeedForward& layer) {
             static const bool fp32=[] {
@@ -273,7 +274,7 @@ double Encoder::run_bounded(Arena& arena,std::span<const Seq> sequences,Buffer x
         Commands cmd(device_,pipes_,diagnostic);
         for (size_t index=first;index<end;++index) run_layer(cmd,index);
         if (end==block_count) rms(cmd,x,w_.bind(m_.out_norm),x,rows_total,d,m_.enc_eps);
-        gpu+=cmd.finish();
+        gpu+=cmd.finish(AnePacing::Stage::encode);
     }
     arena.rewind(entry);
     return gpu;

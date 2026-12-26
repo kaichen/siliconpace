@@ -35,7 +35,7 @@ class SchedulingTest(unittest.TestCase):
         planner.observe(2, 1.0, 3.0, 0.0)
         planner.save()
         self.assertEqual(self.planner().choose(self.equal), 4)
-        for changes in [dict(steps=5), dict(compiled=False), dict(device="second"),
+        for changes in [dict(steps=5), dict(compiled=False), dict(device="second"), dict(pace="eco"),
                         dict(model={**Q8, "precision": "q4"})]:
             self.assertEqual(self.planner(**changes).choose(self.equal), 2)
         self.assertEqual(planner.choose(self.equal[:3], "4"), 2)
@@ -70,7 +70,7 @@ class SpeechCliTest(unittest.TestCase):
         self.load = self.enterContext(patch("apps.pacespeech.quantize.load_ming", return_value=(model, Q8)))
         self.enterContext(patch("apps.pacespeech.runtime.split_text", return_value=["第一句。", "第二句。"]))
         self.batch = self.enterContext(patch("apps.pacespeech.batch.generate_batch"))
-        self.enterContext(patch("apps.pacespeech.scheduler.gpu_meter", return_value=lambda: 0.0))
+        self.enterContext(patch("apps.pacespeech.pace.load_library", return_value=None))
         self.enterContext(redirect_stdout(io.StringIO()))
 
     def test_utf8_stable_seeds_pcm_clipping_metadata_and_no_overwrite(self):
@@ -83,6 +83,8 @@ class SpeechCliTest(unittest.TestCase):
         self.assertEqual(report["clipped_samples"], 2)
         self.assertEqual(report["batches"][0]["samples"], [2, 1])
         self.assertIsNone(report["gpu_joules_estimate"])
+        self.assertEqual(report["pace"]["mode"], "balanced")
+        self.assertIsNone(report["pace"]["dcs_gbps"])
         with wave.open(str(self.dest / "speech.wav")) as f:
             self.assertEqual(f.getparams()[:4], (1, 2, 44100, 3))
             self.assertEqual(np.frombuffer(f.readframes(3), "<i2").tolist(), [6553, 32767, -32767])
