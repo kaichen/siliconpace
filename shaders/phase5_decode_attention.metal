@@ -4,8 +4,8 @@ constant uint CrossPartial=FullCrossPartialFloats;
 
 // Keep scores in fixed registers on full blocks. Only the final block needs
 // key bounds checks. Both paths retain the same eight-key softmax update.
-template<bool Full>
-inline void full_cross_block(thread const float (&query)[4],device const float* key,device const float* value,
+template<bool Full,typename T>
+inline void full_cross_block(thread const float (&query)[4],device const T* key,device const T* value,
     uint stride,uint base,uint last,float dot_scale,uint lane,thread float& peak,thread float& mass,
     thread float (&moments)[4]) {
     const uint n=Full ? 8u : last-base;
@@ -33,7 +33,8 @@ inline void full_cross_block(thread const float (&query)[4],device const float* 
     peak=next;
 }
 
-inline void full_cross_moments(device const float* q,device const float* key,device const float* value,
+template<typename T>
+inline void full_cross_moments(device const float* q,device const T* key,device const T* value,
     uint stride,uint first,uint last,float dot_scale,uint lane,thread float& peak,thread float& mass,
     thread float (&moments)[4]) {
     float query[4];
@@ -47,18 +48,16 @@ inline void full_cross_moments(device const float* q,device const float* key,dev
 }
 
 // Preserve the 2x2 partition boundaries and order of the split production reduction.
-kernel void decode_cross_fused(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]],
-    device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]],
-    device const uint* selected [[buffer(4)]],device float* output [[buffer(5)]],
-    constant Dispatch& p [[buffer(6)]],uint2 group [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float split[4*CrossPartial];
+template<typename T>
+inline void fused_cross(device const float* q,device const uchar* arena,device const CacheSlot* slots,
+    device const DecodeState* state,device const uint* selected,device float* output,constant Dispatch& p,
+    uint2 group,uint simd,uint lane,threadgroup float* split) {
     const uint row=group.y,head=group.x,slot=selected[row/p.origin],stripe=row*p.heads+head;
     const uint n=state[slot].stopped ? 0 : slots[slot].frames;
     const uint a=n*(simd/2)/2,b=n*(simd/2+1)/2;
     const uint first=a+(b-a)*(simd%2)/2,last=a+(b-a)*(simd%2+1)/2;
-    const auto k=reinterpret_cast<device const float*>(arena+slots[slot].cross_key)+head*128;
-    const auto v=reinterpret_cast<device const float*>(arena+slots[slot].cross_value)+head*128;
+    const auto k=reinterpret_cast<device const T*>(arena+slots[slot].cross_key)+head*128;
+    const auto v=reinterpret_cast<device const T*>(arena+slots[slot].cross_value)+head*128;
     float peak=-INFINITY,mass=0,weighted[4]={};
     full_cross_moments(q+stripe*128,k,v,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
     auto here=split+simd*CrossPartial;
@@ -87,6 +86,18 @@ kernel void decode_cross_fused(device const float* q [[buffer(0)]],device const 
         output[stripe*128+col]=total>0 ? fma(s1,m1,s0*m0)/total : 0;
     }
 }
+
+#define FUSED_CROSS(NAME,T) \
+kernel void NAME(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]], \
+    device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]], \
+    device const uint* selected [[buffer(4)]],device float* output [[buffer(5)]], \
+    constant Dispatch& p [[buffer(6)]],uint2 group [[threadgroup_position_in_grid]], \
+    uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float split[4*CrossPartial]; \
+    fused_cross<T>(q,arena,slots,state,selected,output,p,group,simd,lane,split); \
+}
+FUSED_CROSS(decode_cross_fused,float)
+FUSED_CROSS(decode_cross_fused_f16,half)
 
 kernel void decode_cross_partial(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]],
     device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]],

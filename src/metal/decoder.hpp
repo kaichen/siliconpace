@@ -6,7 +6,7 @@
 #include "pipelines.hpp"
 
 namespace flash {
-enum class KvMode {f32,b4,b8};
+enum class KvMode {f32,f16,b4,b8};
 struct CrossCache {
     struct Layer {Buffer k,v;};
     std::vector<Layer> layers;
@@ -34,10 +34,11 @@ public:
                     uint32_t k_step,uint32_t max_new_tokens,const Refill& refill,const Complete& complete,
                     std::span<float> prefill_logits={},const GpuWindow& observe_gpu={}) const;
     std::vector<float> diagnostic_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const;
-    double prepare_batch(Arena& scratch,Buffer encoded,std::span<CrossCache* const> caches,Buffer persistent) const;
+    double prepare_batch(Arena& scratch,Buffer encoded,std::span<const CrossCache* const> caches,Buffer persistent) const;
     size_t cross_bytes(uint32_t frames) const;
     double prepare_bounded(Arena& arena,Buffer encoded,std::span<const Seq> sequences,std::span<const CrossCache> caches) const;
 private:
+    bool paged() const {return mode_==KvMode::b4 || mode_==KvMode::b8;}
     CrossCache::Layer cross_layer(const Arena& arena,const CrossCache& cache,size_t layer) const;
     const Device& device_;
     const Pipelines& pipes_;

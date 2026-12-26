@@ -6,7 +6,7 @@ template<> struct MatrixOperands<true> {using Scalar=half;using Fragment=simdgro
 
 // Input staging and output scattering have disjoint lifetimes. Reusing the
 // same storage caps a 64x64 tile at 16 KiB of threadgroup memory.
-template<uint Format,uint Rows,bool Half>
+template<uint Format,uint Rows,uint N,bool Half>
 inline void encoder_tile(device const float* input,device const uchar* weights,device const float* bias,
     device const float* residual,device float* y,constant Dispatch& p,uint2 group,uint tid,uint sg,uint lane,
     threadgroup float* scratch) {
@@ -14,33 +14,36 @@ inline void encoder_tile(device const float* input,device const uchar* weights,d
     using Fragment=typename MatrixOperands<Half>::Fragment;
     auto left=reinterpret_cast<threadgroup Scalar*>(scratch);
     auto right=left+Rows*32;
-    constexpr uint N=64, Threads=Rows*4;
-    const uint mr=group.y*Rows,nr=group.x*N,r=(sg>>1)*16,c=(sg&1)*32;
+    constexpr uint Threads=Rows*N/16;
+    const uint mr=group.y*Rows,nr=group.x*N,r=sg/(N/32)*16,c=sg%(N/32)*32;
     simdgroup_float8x8 accum[8];
     for (uint j=0;j<8;++j) accum[j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-    // The decoder down projection keeps FP32 operands. Stage a whole Q8
-    // block with two lanes and move device reads ahead of the reuse barrier.
-    constexpr bool WideQ8=Format==8 && Rows==32 && !Half;
-    const uint row=tid/4,col=tid/2;
-    const auto xrow=input+uint64_t(min(mr+row,p.rows-1))*p.in_width+(tid&3)*8;
+    // Both FP32 down tiles stage 96 vectors of length 32. For 33 to 64 rows, use a 64x32
+    // tile so each Q8 weight block is loaded once without converting the activations to half.
+    constexpr bool WideQ8=Format==8 && (Rows==32 || N==32) && !Half;
+    constexpr uint XThreads=Threads/Rows,WThreads=Threads/N;
+    constexpr uint XVec=8/XThreads,WVec=8/WThreads;
+    const uint row=tid/XThreads,col=tid/WThreads;
+    const auto xrow=input+uint64_t(min(mr+row,p.rows-1))*p.in_width+(tid%XThreads)*XVec*4;
     const auto wrow=weights+p.weight_offset+uint64_t(min(nr+col,p.out_width-1))*p.weight_stride;
     for (uint base=0;base<p.in_width;base+=32) {
         if constexpr (WideQ8) {
             const auto block=wrow+(base/32)*34;
             const float scale=float(*reinterpret_cast<device const half*>(block));
-            float4 w[4];
+            float4 w[WVec],x[XVec];
             #pragma unroll
-            for (uint j=0;j<4;++j)
-                w[j]=scale*float4(*reinterpret_cast<device const packed_char4*>(block+2+(tid&1)*16+4*j));
-            const auto x0=float4(*reinterpret_cast<device const packed_float4*>(xrow+base));
-            const auto x1=float4(*reinterpret_cast<device const packed_float4*>(xrow+base+4));
+            for (uint j=0;j<WVec;++j)
+                w[j]=scale*float4(*reinterpret_cast<device const packed_char4*>(block+2+(tid%WThreads)*WVec*4+4*j));
+            #pragma unroll
+            for (uint j=0;j<XVec;++j)
+                x[j]=float4(*reinterpret_cast<device const packed_float4*>(xrow+base+j*4));
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto x=reinterpret_cast<threadgroup packed_float4*>(left+row*32+(tid&3)*8);
-            auto ytile=reinterpret_cast<threadgroup packed_float4*>(right+col*32+(tid&1)*16);
-            x[0]=packed_float4(x0);
-            x[1]=packed_float4(x1);
+            auto xtile=reinterpret_cast<threadgroup packed_float4*>(left+row*32+(tid%XThreads)*XVec*4);
+            auto ytile=reinterpret_cast<threadgroup packed_float4*>(right+col*32+(tid%WThreads)*WVec*4);
             #pragma unroll
-            for (uint j=0;j<4;++j) ytile[j]=packed_float4(w[j]);
+            for (uint j=0;j<XVec;++j) xtile[j]=packed_float4(x[j]);
+            #pragma unroll
+            for (uint j=0;j<WVec;++j) ytile[j]=packed_float4(w[j]);
         } else for (uint item=tid;item<(Rows+N)*8;item+=Threads) {
             const uint i=item/8,v=(item%8)*4;
             const uint k=base+v;
@@ -79,18 +82,18 @@ inline void encoder_tile(device const float* input,device const uchar* weights,d
         if (row<p.rows && col<p.out_width) y[output_index(p,row,col)]=epilogue(scratch[item],bias,residual,p,row,col);
     }
 }
-#define ENC_TILE(NAME,F,R,H) \
+#define ENC_TILE(NAME,F,R,N,H) \
 kernel void NAME(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]], \
     device const float* bias [[buffer(2)]],device const float* residual [[buffer(3)]], \
     device float* y [[buffer(4)]],constant Dispatch& p [[buffer(5)]], \
     uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]], \
     uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
-    threadgroup float tile[R==32 ? 3072 : 4096]; \
-    encoder_tile<F,R,H>(x,w,bias,residual,y,p,group,tid,sg,lane,tile); \
+    threadgroup float tile[(R+N)*32]; \
+    encoder_tile<F,R,N,H>(x,w,bias,residual,y,p,group,tid,sg,lane,tile); \
 }
 #define ENC_FORMAT(NAME,F) \
-    ENC_TILE(encoder32_##NAME,F,32,false) \
-    ENC_TILE(encoder64_##NAME,F,64,false)
+    ENC_TILE(encoder32_##NAME,F,32,64,false) \
+    ENC_TILE(encoder64_##NAME,F,64,64,false)
 
 ENC_FORMAT(f32,0)
 ENC_FORMAT(f16,1)
@@ -98,6 +101,7 @@ ENC_FORMAT(q4_0,2)
 ENC_FORMAT(q8_0,8)
 ENC_FORMAT(q3_k,11)
 ENC_FORMAT(q4_k,12)
+ENC_TILE(decode_down64_q8_0,8,64,32,false)
 
 template<uint Format,uint Rows>
 inline void gate_tile(device const float* input,device const uchar* wg,device const uchar* wu,

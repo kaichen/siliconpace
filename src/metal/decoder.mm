@@ -16,23 +16,24 @@ Decoder::Decoder(const Device& d,const Pipelines& p,const Cohere& m,const Weight
     }
 }
 size_t Decoder::cross_bytes(uint32_t frames) const {
-    const size_t row=mode_==KvMode::f32 ? m_.e*4 : m_.e/32*(mode_==KvMode::b4 ? 34 : 18);
+    const size_t row=paged() ? m_.e/32*(mode_==KvMode::b4 ? 34 : 18) : m_.e*(mode_==KvMode::f16 ? 2 : 4);
     return 2*m_.decoder.size()*frames*row;
 }
 CrossCache::Layer Decoder::cross_layer(const Arena& arena,const CrossCache& cache,size_t layer) const {
-    if (mode_==KvMode::f32) return cache.layers.at(layer);
+    if (!paged()) return cache.layers.at(layer);
     const auto memory=arena.lease(cache.lease);
     const auto side=cross_bytes(cache.frames)/(2*m_.decoder.size());
     return {memory.sub(2*layer*side,side),memory.sub((2*layer+1)*side,side)};
 }
 CrossCache Decoder::allocate_cross(Arena& arena,uint32_t frames) const {
     CrossCache cache{.layers={},.frames=frames};
-    if (mode_!=KvMode::f32) {
+    if (paged()) {
         cache.lease=arena.acquire(cross_bytes(frames),ArenaUse::cross_kv);
         return cache;
     }
+    const auto side=cross_bytes(frames)/(2*m_.decoder.size());
     for (size_t i=0;i<m_.decoder.size();++i)
-        cache.layers.push_back({arena.floats(size_t(frames)*m_.e),arena.floats(size_t(frames)*m_.e)});
+        cache.layers.push_back({arena.take(side),arena.take(side)});
     return cache;
 }
 double Decoder::prepare_bounded(Arena& arena,Buffer encoded,std::span<const Seq> sequences,
@@ -69,6 +70,11 @@ double Decoder::prepare_bounded(Arena& arena,Buffer encoded,std::span<const Seq>
     return ms;
 }
 double Decoder::prepare(Arena& arena,Buffer encoded,const CrossCache& cache) const {
+    if (mode_==KvMode::f16) {
+        // Projection writes float. Scatter from scratch instead of projecting in place into a half cache.
+        const auto* target=&cache;
+        return prepare_batch(arena,encoded,{&target,1},arena.storage());
+    }
     Commands cmd(device_,pipes_);
     auto bridge=arena.floats(size_t(cache.frames)*m_.e);
     linear(cmd,w_,encoded,m_.bridge,bridge,cache.frames);
@@ -82,7 +88,7 @@ double Decoder::prepare(Arena& arena,Buffer encoded,const CrossCache& cache) con
     }
     return cmd.finish();
 }
-double Decoder::prepare_batch(Arena& scratch,Buffer encoded,std::span<CrossCache* const> caches,
+double Decoder::prepare_batch(Arena& scratch,Buffer encoded,std::span<const CrossCache* const> caches,
                               Buffer persistent) const {
     const auto count=uint32_t(caches.size());
     if (!count) return 0;
@@ -107,6 +113,7 @@ double Decoder::prepare_batch(Arena& scratch,Buffer encoded,std::span<CrossCache
     linear(cmd,w_,encoded,m_.bridge,bridge,rows);
     Dispatch p{};
     p.rows=count;p.heads=m_.q_heads;p.head_dim=m_.a;p.epsilon=m_.dec_eps;
+    p.flags=mode_==KvMode::f16;
     for (size_t layer=0;layer<m_.decoder.size();++layer) {
         const auto& l=m_.decoder[layer];
         linear(cmd,w_,bridge,l.ck,key,rows);
@@ -154,7 +161,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         throw std::runtime_error("invalid decoder slots, prompt or K-step");
     const uint32_t pre=uint32_t(prompt.size());
     const auto limit=max_new_tokens ? std::min(context-pre,max_new_tokens) : context-pre;
-    const bool bounded=mode_!=KvMode::f32;
+    const bool bounded=paged();
     const bool materialize=materialize_logits_ || !prefill_logits.empty();
     if (bounded && (!arena.unified() || m_.a!=128 || m_.q_heads!=2*m_.kv_heads || (batch!=4 && batch!=8)))
         throw std::runtime_error("paged KV requires the Nano B4 or B8 unified arena");
@@ -254,14 +261,16 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             if (bounded) cmd.groups(mode_==KvMode::b4 ? "dec_attn_cross_q8" : "dec_attn_cross_q4",
                 {q,memory,descriptors,states,h,selection,page_table},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             else if (!prefill && fused_cross)
-                cmd.groups("decode_cross_fused",{q,memory,descriptors,states,selection,h},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+                cmd.groups(mode_==KvMode::f16 ? "decode_cross_fused_f16" : "decode_cross_fused",
+                           {q,memory,descriptors,states,selection,h},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             else if (!prefill && cross_splits>1) {
                 p.extent=cross_splits;
                 cmd.groups(cross_exact?"decode_cross_partial_exact":"decode_cross_partial",{q,memory,descriptors,states,selection,cross_partial},
                            MTLSizeMake(m_.q_heads,rows,cross_splits),128/cross_splits,&p,sizeof(p));
                 p.extent=cross_partials;
                 cmd.groups("decode_cross_merge",{cross_partial,h},MTLSizeMake(m_.q_heads,rows,1),32,&p,sizeof(p));
-            } else cmd.groups("decode_cross",{q,memory,descriptors,states,h,selection},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+            } else cmd.groups(mode_==KvMode::f16 ? "decode_cross_f16" : "decode_cross",
+                              {q,memory,descriptors,states,h,selection},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             project(h,l.co,x,x);
             feed_forward(cmd,w_,l.ff,x,h,gate,up,rows,m_.e,m_.dec_eps,1,true,{},{},{},fast_decode);
         }

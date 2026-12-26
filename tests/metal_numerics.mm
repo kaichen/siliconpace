@@ -229,7 +229,7 @@ void projection_orientation(const Device& d,const Pipelines& pipes) {
 
 void wide_down(const Device& d,const Pipelines& p) {
     {
-        constexpr uint32_t rows=24,width=3072,cols=1024;
+        constexpr uint32_t rows=64,width=3072,cols=1024;
         const uint32_t stride=row_bytes(WeightType::q8_0,width);
         auto weights=d.shared(stride*cols);
         auto data=static_cast<std::byte*>(weights.contents());
@@ -240,18 +240,30 @@ void wide_down(const Device& d,const Pipelines& p) {
         }
         std::vector<float> input(rows*width);
         for (size_t i=0;i<input.size();++i) input[i]=float(int(i%61)-30)/3;
-        input[width-1]=131072;
+        input[width-1]=131072;input[32*width]=-120000;input.back()=131072;
         auto x=copy(d,input),res=copy(d,std::vector<float>(rows*cols,0.1f));
         auto ref=d.shared(rows*cols*4),out=d.shared(rows*cols*4);
-        for (uint32_t m:{2,21,24}) {
+        for (uint32_t m:{2,21,24,33,48,64}) {
             Commands cmd(d,p);
             dense(cmd,x,weights,res,res,ref,m,width,cols,WeightType::q8_0,10,1,true);
             Dispatch args{};
             args.rows=m;args.in_width=width;args.out_width=cols;args.weight_stride=stride;args.flags=10;args.scale=1;
-            cmd.groups(m==2 ? "decode_down2_q8_0" : "decode_down8_q8_0",{x,weights,res,res,out},
-                       MTLSizeMake(cols/4,m==2 ? 1 : (m+7)/8,1),128,&args,sizeof(args));
+            if (m>32)
+                cmd.groups("decode_down64_q8_0",{x,weights,res,res,out},MTLSizeMake(cols/32,1,1),128,&args,sizeof(args));
+            else
+                cmd.groups(m==2 ? "decode_down2_q8_0" : "decode_down8_q8_0",{x,weights,res,res,out},
+                           MTLSizeMake(cols/4,m==2 ? 1 : (m+7)/8,1),128,&args,sizeof(args));
             cmd.finish();
             CHECK(std::memcmp(out.contents(),ref.contents(),size_t(m)*cols*4)==0);
+            for (uint32_t row:{0u,m-1}) for (uint32_t col:{0u,31u,32u,cols-1}) {
+                double sum=0.1;
+                for (uint32_t j=0;j<width;++j) {
+                    const auto block=data+col*stride+(j/32)*34;
+                    const auto q=static_cast<int8_t>(block[2+j%32]);
+                    sum+=double(input[row*width+j])*q*double(_Float16(0.001f));
+                }
+                near(static_cast<float*>(out.contents())[row*cols+col],float(sum),.05f);
+            }
         }
     }
     constexpr uint32_t k=3840,n=1280,m=97;
@@ -629,6 +641,59 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
     exact.groups("decode_cross_merge",{partial,result},grid,32,&p,sizeof(p));
     exact.finish();
     CHECK(std::memcmp(reference.contents(),result.contents(),result.bytes)==0);
+    // Test scatter into byte-addressed half slots, then check both readers against FP64 softmax.
+    auto halves=descriptors;
+    std::array<uint32_t,slots> starts{};
+    std::exclusive_scan(lengths.begin(),lengths.end(),starts.begin(),0u);
+    for (auto& slot:halves) {slot.cross_key/=2;slot.cross_value/=2;}
+    auto half_map=d.shared(sizeof(halves)),offsets=d.shared(sizeof(starts)),packed=d.shared(storage/2);
+    std::memcpy(half_map.contents(),halves.data(),sizeof(halves));
+    std::memcpy(offsets.contents(),starts.data(),sizeof(starts));
+    const auto blocks=(starts.back()+lengths.back())*heads;
+    std::vector<float> raw(blocks*width),values(raw.size());
+    std::generate(raw.begin(),raw.end(),sample);
+    std::generate(values.begin(),values.end(),sample);
+    // One frame exposes the half boundaries without a softmax reduction masking conversion errors.
+    const auto single=starts[2]*heads*width;
+    values[single]=65504;values[single+1]=-65504;
+    values[single+2]=1.0f+0x1p-11f;values[single+3]=1.0f+3*0x1p-11f;
+    auto keys=copy(d,raw),v=copy(d,values),gamma=copy(d,std::vector<float>(width,1));
+    p.rows=slots;p.epsilon=1e-5f;p.flags=1;
+    Commands half(d,pipes);
+    half.groups("cross_scatter",{keys,v,gamma,packed,half_map,offsets},MTLSizeMake(blocks,1,1),32,&p,sizeof(p));
+    half.groups("decode_cross_f16",{q,packed,half_map,state,reference,selected},grid,128,&p,sizeof(p));
+    half.groups("decode_cross_fused_f16",{q,packed,half_map,state,selected,result},grid,128,&p,sizeof(p));
+    half.finish();
+    for (uint32_t row=0;row<rows;++row) for (uint32_t h=0;h<heads;++h) {
+        const auto slot=order[row/prompt],idx=(row*heads+h)*width;
+        const auto frames=slots_state[slot].stopped ? 0 : lengths[slot];
+        const auto* bytes=static_cast<const std::byte*>(packed.contents());
+        auto k=reinterpret_cast<const _Float16*>(bytes+halves[slot].cross_key);
+        auto value=reinterpret_cast<const _Float16*>(bytes+halves[slot].cross_value);
+        std::vector<double> scores(frames);
+        double peak=-INFINITY;
+        for (uint32_t t=0;t<frames;++t) {
+            const auto off=(t*heads+h)*width,src=starts[slot]*heads*width+off;
+            double ss=0;
+            for (uint32_t i=0;i<width;++i) ss+=double(raw[src+i])*raw[src+i];
+            const double scale=1/std::sqrt(ss/width+p.epsilon);
+            for (uint32_t i=0;i<width;++i) {
+                near(float(k[off+i]),float(raw[src+i]*scale),.001f);
+                near(float(value[off+i]),float(_Float16(values[src+i])),0);
+                scores[t]+=double(query[idx+i])*double(k[off+i]);
+            }
+            scores[t]*=p.scale;
+            peak=std::max(peak,scores[t]);
+        }
+        double mass=0;
+        for (auto& a:scores) {a=std::exp(a-peak);mass+=a;}
+        for (uint32_t i=0;i<width;++i) {
+            double sum=0;
+            for (uint32_t t=0;t<frames;++t) sum+=scores[t]*double(value[(t*heads+h)*width+i]);
+            const float expected=mass ? float(sum/mass) : 0;
+            for (auto buf:{reference,result}) near(static_cast<float*>(buf.contents())[idx+i],expected,1e-5f);
+        }
+    }
     p.kv_heads=kv_heads;
     Commands self(d,pipes);
     self.groups("decode_self_gqa",{q,kv,map,state,reference,selected},grid,128,&p,sizeof(p));

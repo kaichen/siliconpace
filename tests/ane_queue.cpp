@@ -154,6 +154,9 @@ void finish_estimates() {
     near(slower.metal_ms,1.5*plan.metal_ms,.01);
     CHECK(slower.metal_left<plan.metal_left && slower.grant==0);
     pace.decoded=8;pace.decoded_ms=40.*8;
+    pace.admitted=20;
+    CHECK(forecast().grant==0 && forecast(80,0,0).grant==0);
+    pace.admitted=64;
     CHECK(forecast().grant>0);
     const auto early=forecast(48,0,60);
     pace.decoded_ms+=40.*44;
@@ -194,6 +197,20 @@ void final_pack() {
     pace.active(true);
     EncoderQueue q(64,false,2,{},false,&pace);
     pace.seed({.service_ms=200,.metal_ms_row=.5,.decode_ms=40});
+    // A transiently expensive decode estimate can predict the last pack
+    // more than a full decode wave before the ANE actually finishes.
+    EncoderQueue long_tail(64,false,2,{},false,&pace);
+    for (size_t i=0;i<50;++i) {
+        auto j=job(i);j->rows=400;j->frames=3200;
+        long_tail.enqueue(j);
+    }
+    long_tail.finish_producer();
+    EncoderRates::Plan early{};
+    auto first=long_tail.claim_gpu(10,true,0,64,&early);
+    CHECK(!first.empty() && first.size()==early.metal_left);
+    pace.seed({.service_ms=400,.metal_ms_row=.3,.decode_ms=30});
+    CHECK(!long_tail.claim_gpu(10,true,0,64).empty());
+    pace.seed({.service_ms=200,.metal_ms_row=.5,.decode_ms=40});
     // Simulate a final group straddling two windows. GPU takes the
     // shortest clips. Long clips need time to decode after ANE finishes.
     for (size_t i=0;i<14;++i) {
@@ -207,6 +224,10 @@ void final_pack() {
     auto gpu=q.claim_gpu(10,true,0,64,&plan);
     CHECK(!gpu.empty() && gpu.size()==plan.metal_left);
     CHECK(gpu.front()->index==60 && q.claim_ane({})->index==73);
+    pace.seed({.service_ms=500,.metal_ms_row=.2,.decode_ms=20});
+    CHECK(q.claim_gpu(10,true,0,64).empty());
+    q.disable_ane();
+    CHECK(!q.claim_gpu(10,true,0,64).empty());
 }
 
 void power_feedback() {
@@ -242,6 +263,19 @@ void power_feedback() {
     near(feedback(1,18,.5),feedback(3,180,.8),.001);
 
     AnePacing pace;
+    // A slow Core ML load must not grant multiple speculative packs,
+    // even with a profile left by a much slower recording.
+    AnePacing seeded;
+    seeded.seed({.service_ms=320,.metal_ms_row=.35,.decode_ms=35});
+    EncoderQueue during_load(64,true,2,{},false,&seeded);
+    for (size_t i=0;i<64;++i) during_load.enqueue(job(i));
+    CHECK(during_load.claim_gpu(10,true,0,64).size()==10);
+    CHECK(during_load.claim_gpu(10,true,10,54).empty());
+    during_load.finish_producer();
+    CHECK(during_load.claim_gpu(10,true,10,54).empty());
+    during_load.ane_loaded();
+    CHECK(during_load.claim_ane({}));
+
     // Loading Core ML early must not change a single-pack recording's route.
     EncoderQueue q(64,true,2,{},false,&pace);
     q.ane_loaded();
@@ -274,8 +308,8 @@ void quantized_pacing() {
             t=end;
         };
         const auto base=pace.duty(Stage::encode);
-        CHECK(base>fp16.initial_duty(.5));
-        near(pace.duty(Stage::decode),2./3.,.001);
+        CHECK(base>sp_pace_budget(SP_PACE_ECO,0)*fp16.initial_duty(.5));
+        near(pace.duty(Stage::decode),sp_pace_budget(SP_PACE_ECO,0)*2./3.,.001);
         for (int i=0;i<100;++i) sample(200);
         near(pace.duty(Stage::encode),base,.001);
         pace.observe_power(10*scale,.5,600);
@@ -310,7 +344,7 @@ void quantized_pacing() {
     pace.completed(Stage::decode,30);
     pace.retired(1);
     const auto profile=pace.profile(1);
-    near(profile.encode_duty,limited,.001);
+    near(profile.encode_duty*sp_pace_budget(SP_PACE_ECO,0),limited,.001);
     near(profile.decode_duty,2./3.,.001);
     AnePacing next;
     next.configure_traffic(q8,fp16);

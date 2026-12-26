@@ -88,15 +88,17 @@ struct EncoderRates {
         const auto plan=marginal_plan({remaining,delivery,metal,gpu,drain,penalty,pending});
         const auto want=plan.count;
         auto grant=free ? std::min({want,limit,free+limit/2}) : 0;
+        // Short probes can retire before the model is ready. Keep the
+        // startup bound even when the decoder briefly goes idle.
+        if (!pace.decoded || pace.admitted<active+free)
+            grant=pace.encoded>=2*limit ? 0 : std::min(grant,2*limit-pace.encoded);
         if (active) {
             // Limit the queue behind the decoder, including new ANE arrivals.
             const double slack=std::max(0.,free+.375*(active+free)-ready-.5*inflight);
             const auto seats=size_t(std::round(slack/(1+metal/delivery)));
             grant=std::min(grant,seats);
-            // Reassess after the first completions rather than committing a
-            // third pack against a nearly full wave.
             const bool crowded=active>3*(active+free)/4;
-            if (!pace.decoded && (crowded || pace.encoded>=2*limit)) grant=0;
+            if (!pace.decoded && crowded) grant=0;
             if (crowded || pending<=active+free) grant=std::min(grant,(2*limit+2)/3);
             if (limit>=4 && (grant<2 || (grant<4 && grant<want))) grant=0;
         }
@@ -209,8 +211,12 @@ public:
             });
             // After the last projected Metal pack, start the longer ANE
             // segments first so shorter decodes can drain at the end.
-            if (tail && count==plan.metal_left)
+            // A full sorting window may still contain several later packs.
+            // Commit only the drain, leaving earlier estimates revisable.
+            if (tail && count==plan.metal_left && pending_.size()-count<=2*limit) {
+                committed_tail_=true;
                 std::reverse(pending_.begin()+count,pending_.end());
+            }
         }
         for (auto it=pending_.begin();selected.size()<count && it!=pending_.end();) {
             if (!gpu_eligible(*it)) {++it;continue;}
@@ -340,11 +346,14 @@ private:
                     EncoderRates::Plan* forecast=nullptr) const {
         if (pending_.empty()) return 0;
         if (disabled_) return std::min(limit,pending_.size());
-        if (!concurrent && !replay_) return 0;
+        if (committed_tail_ || (!concurrent && !replay_)) return 0;
         if (replay_) {
             const auto pending=size_t(std::count_if(pending_.begin(),pending_.end(),[&](const Job& job){return gpu_eligible(job);}));
             return (!active || pending>=limit || eof_) ? std::min(limit,pending) : 0;
         }
+        // Loading time is not an ANE service sample. Allow a single real
+        // probe pack, then let the marginal plan choose further offloads.
+        if (pacing_ && loading_ && !initial_pack_) return 0;
         if (loading_ || initial_pack_) {
             const size_t first=pacing_ ? std::min(quota_,std::max(limit,window)) : limit;
             return pending_.size()>=first || eof_ ? std::min(limit,pending_.size()) : 0;
@@ -371,7 +380,7 @@ private:
     size_t quota_,max_ane_inflight_,live_=0,ane_inflight_=0,peak_ane_inflight_=0;
     EncoderRates rates_;
     ScheduleClock::time_point last_ane_end_{};
-    bool eof_=false,disabled_=false,initial_pack_=false,loading_,replay_;
+    bool eof_=false,disabled_=false,initial_pack_=false,committed_tail_=false,loading_,replay_;
     AnePacing* pacing_;
 };
 }

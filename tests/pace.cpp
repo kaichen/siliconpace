@@ -88,7 +88,12 @@ static void slicing() {
 static void modes() {
     AnePacing eco(SP_PACE_ECO),balanced,max(SP_PACE_MAX);
     eco.active(true);balanced.active(true);max.active(true);
+    CHECK(eco.duty(Stage::decode)==balanced.duty(Stage::decode));
+    CHECK(!balanced.yielding() && balanced.decode_slice(8,1)==4);
+    balanced.active(false);
+    CHECK(balanced.duty(Stage::decode)==1 && balanced.decode_slice(8,1)==8);
     CHECK(eco.duty(Stage::decode)<balanced.duty(Stage::decode));
+    balanced.active(true);
     CHECK(eco.decode_slice(8,1)==4);
     sp_pace_sample s{.1,-1,-1,-1,-1,-1,-1,-1,-1,0,SP_PACE_CPU_DCS};
     balanced.observe_sample(s);

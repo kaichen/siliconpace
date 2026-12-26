@@ -17,6 +17,7 @@ public:
     unsigned hits() const { return hits_; }
     bool full_model() const {return full_model_;}
     bool full_production() const {return full_production_;}
+    bool default_q8_decode() const {return default_q8_decode_;}
     FullDecodeRoute full_decode() const {return full_decode_;}
     AnePacing* pacing() const {return pacing_;}
     bool adaptive() const {return pacing_ && pacing_->adaptive();}
@@ -24,7 +25,7 @@ private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
     unsigned hits_=0;
     bool full_model_=false;
-    bool full_production_=false;
+    bool full_production_=false,default_q8_decode_=false;
     FullDecodeRoute full_decode_=FullDecodeRoute::control;
     AnePacing* pacing_;
 };
@@ -40,6 +41,7 @@ public:
     double finish(AnePacing::Stage stage=AnePacing::Stage::cross);
     bool adaptive() const {return pipes_.adaptive();}
     bool full_model() const {return pipes_.full_model();}
+    bool default_q8_decode() const {return pipes_.default_q8_decode();}
     FullDecodeRoute full_decode() const {return pipes_.full_decode();}
 private:
     void begin();

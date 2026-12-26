@@ -37,12 +37,12 @@ class AnePacing {
 public:
     enum class Stage {cross,encode,decode};
     explicit AnePacing(sp_pace_mode mode=SP_PACE_BALANCED,bool adaptive=true)
-        : mode_(mode),adaptive_(adaptive),budget_scale_(sp_pace_budget(mode,0)) {}
+        : mode_(mode),adaptive_(adaptive) {}
     bool adaptive() const {return adaptive_;}
-    bool yielding() const {return budget_scale_.load()<1.;}
+    bool yielding() const {return cpu_scale()<1.;}
     // Only the serial Mel producer calls this, after publishing its result.
     void yield_cpu(double work_ms) {
-        const double scale=budget_scale_.load();
+        const double scale=cpu_scale();
         if (scale>=1) return;
         const auto start=Clock::now();
         std::this_thread::sleep_for(Millis(work_ms*(1/scale-1)));
@@ -52,7 +52,8 @@ public:
     uint32_t decode_slice(uint32_t remaining,size_t slots) {
         uint32_t n=remaining;
         if (adaptive_ && slots>=32) n=std::min(n,slots>=48 ? 2u : 4u);
-        if (yielding()) n=std::min(n,slots>=32 || budget_scale_.load()<.8 ? 2u : 4u);
+        const double scale=gpu_scale();
+        if (scale<1) n=std::min(n,slots>=32 || scale<.8 ? 2u : 4u);
         if (mode_!=SP_PACE_MAX && busy_>.35 && active_power_>0) {
             const double ratio=watts_/(busy_*active_power_);
             if (ratio>1.25) n=std::min(n,ratio>1.5 ? 2u : 4u);
@@ -158,7 +159,7 @@ public:
     void start_meter() {meter_.reset(sp_pace_create());}
     void observe_sample(const sp_pace_sample& sample) {
         stats.observe(sample);
-        budget_scale_.store(sp_pace_budget(mode_,sample.pressure));
+        pressure_.store(sample.pressure);
         // Machine-wide watts during external GFX work would inflate our envelope.
         observe_power(sample.pressure&SP_PACE_GPU_DCS ? -1. : sample.gpu_watts,
                       sample.own_gpu_fraction,sample.interval_s*1000.);
@@ -179,7 +180,7 @@ public:
         ++power_samples;
     }
     double watts() const {return watts_;}
-    double duty(Stage stage) const {return budget_scale_.load()*overlap_duty(stage);}
+    double duty(Stage stage) const {return gpu_scale()*overlap_duty(stage);}
     double overlap_duty(Stage stage) const {
         if (stage==Stage::cross || !active_.load()) return 1;
         const double target=stage==Stage::encode ? encode_ : decode_;
@@ -202,7 +203,7 @@ public:
         overrun_=0;
         // Cross refills can spend much of the gap mapping new cache pages.
         // Carry unpaid time to the next command, without crediting GPU work.
-        if (stage==Stage::cross && !yielding()) carried_=std::max(0.,left);
+        if (stage==Stage::cross && gpu_scale()==1) carried_=std::max(0.,left);
         else if (left>0 && (active_.load() || yielding())) {
             std::this_thread::sleep_for(Millis(left));
             const double slept=Millis(Clock::now()-now).count();
@@ -227,7 +228,7 @@ public:
         // Do not train the next run on intentional foreground or eco backoff.
         const double normal=overlap_duty(stage);
         if (normal<1) (stage==Stage::encode ? encode_share_ : decode_share_).add(gpu_ms,normal);
-        const double share=normal*budget_scale_.load();
+        const double share=normal*gpu_scale();
         budget_=std::max(0.,gpu_ms*(1/share-1)+carried_-host);
         carried_=0;
     }
@@ -238,6 +239,13 @@ public:
     size_t encoded=0,encoded_rows=0,decoded=0,admitted=0;
     size_t samples=0,power_samples=0;
 private:
+    double cpu_scale() const {return sp_pace_budget(mode_,pressure_.load());}
+    double gpu_scale() const {
+        // Protect concurrent predictions even without foreground pressure.
+        // The CPU producer and the Metal-only tail retain the requested mode.
+        const bool limited=adaptive_ && mode_==SP_PACE_BALANCED && active_.load();
+        return sp_pace_budget(limited ? SP_PACE_ECO : mode_,pressure_.load());
+    }
     // Only overlapping commands contribute to the next recording's share.
     // Weight by duration so many small decode commands do not dominate it.
     struct Share {
@@ -279,7 +287,7 @@ private:
     double baseline_=0,while_encoding_=0,while_decoding_=0,step_ms_=0,active_power_=0;
     const sp_pace_mode mode_;
     const bool adaptive_;
-    std::atomic<double> budget_scale_;
+    std::atomic<uint32_t> pressure_{0};
     std::unique_ptr<sp_pace_meter,decltype(&sp_pace_destroy)> meter_{nullptr,&sp_pace_destroy};
     double watts_=0,busy_=0,active_ms_=0;
     Time last_{},older_{},submitted_{},finished_{};

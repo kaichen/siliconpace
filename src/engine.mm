@@ -110,14 +110,16 @@ void transcribe(const RunConfig& c) {
         if (c.bench) counters.residency("model_open",weights.resident_bytes());
         if (bounded && (!compact || model.d!=768 || model.head!=96 || model.e!=1024 || model.kv!=512 || model.decoder.size()!=4))
             throw std::runtime_error("--nano-arena requires a Cohere Nano model and --profile compact");
-        const auto kv_mode=!bounded ? KvMode::f32 : c.nano_arena==4 ? KvMode::b4 : KvMode::b8;
         const size_t encoder_overlap_credit=model.encoder.front().ff1.gate.tensor->type==WeightType::q4_k ?
             25'000'000 : 22'000'000;
         const uint32_t dec_batch=c.dec_batch.value_or(pipes.full_production() &&
             (type==WeightType::q8_0 || type==WeightType::q3_k) ? 24 : 16);
         const uint32_t batch_limit=bounded ? c.nano_arena : compact ? 1u : std::min(dec_batch,adaptive ? 64u : 32u);
         const uint32_t enc_limit=std::min({c.enc_batch,batch_limit,bounded ? 4u : 16u});
-        const auto cross_max=size_t(model.decoder.size())*Encoder::time_rows(model.clip*model.rate/model.hop)*model.e*8;
+        const auto kv_mode=bounded ? (c.nano_arena==4 ? KvMode::b4 : KvMode::b8) :
+            pipes.default_q8_decode() && batch_limit>1 && !c.bench_families ? KvMode::f16 : KvMode::f32;
+        Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode);
+        const auto cross_max=decoder.cross_bytes(Encoder::time_rows(model.clip*model.rate/model.hop));
         const auto self_max=size_t(model.decoder.size())*std::min(model.max_ctx,model.max_length)*model.kv*4;
         const size_t capacity=bounded ? 38'000'000 : compact ? std::max<size_t>(24'000'000,cross_max+self_max+1'250'000) :
             std::max<size_t>(48'000'000,cross_max*(batch_limit+enc_limit)+self_max*batch_limit+20'000'000);
@@ -125,7 +127,6 @@ void transcribe(const RunConfig& c) {
         Encoder encoder(device,pipes,model,weights,!compact);
         const size_t folded=model.folded.size()*sizeof(float);
         std::vector<float>().swap(model.folded);
-        Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode);
         Mel mel(model);
         std::string ane_failure;
         bool coreml_loaded=false;
@@ -154,7 +155,8 @@ void transcribe(const RunConfig& c) {
         const size_t qkv_groups=model.encoder.size()+model.decoder.size();
         std::cerr<<"PaceTranscribe "<<model_name<<", "<<device.name()<<", profile "<<c.profile
                  <<", fused QKV "<<fused_qkv<<'/'<<qkv_groups<<", fused FFN "<<fused_ffn<<'/'<<groups
-                 <<", greedy Metal, FP32 accumulators, "<<(bounded ? kv_mode==KvMode::b4 ? "B4 Q8/F16 KV" : "B8 Q4/Q8 KV" : "F32/F16 KV")<<'\n';
+                 <<", greedy Metal, FP32 accumulators, "<<(bounded ? kv_mode==KvMode::b4 ? "B4 Q8/F16 KV" : "B8 Q4/Q8 KV" :
+                    kv_mode==KvMode::f16 ? "F16/F16 KV" : "F32/F16 KV")<<'\n';
         uint32_t largest_batch=0, largest_enc_batch=0;
         std::array<size_t,17> encoder_packs{};
         size_t queued_rows_peak=0;
@@ -896,7 +898,9 @@ void transcribe(const RunConfig& c) {
             <<",\"align\":\"none\",\"profile\":"<<json_string(c.profile)
             <<",\"nano_arena_slots\":"<<c.nano_arena<<",\"materialize_logits\":"<<(c.materialize_logits?"true":"false")
             <<",\"precision\":"<<json_string(kv_mode==KvMode::b4 ? "fp32-accumulation-cross-q8-self-f16" :
-                 kv_mode==KvMode::b8 ? "fp32-accumulation-cross-q4-self-q8" : "fp32-accumulation-row-scaled-encoder-swiglu-cross-f32-self-f16")
+                 kv_mode==KvMode::b8 ? "fp32-accumulation-cross-q4-self-q8" :
+                 kv_mode==KvMode::f16 ? "fp32-accumulation-row-scaled-encoder-swiglu-cross-f16-self-f16" :
+                 "fp32-accumulation-row-scaled-encoder-swiglu-cross-f32-self-f16")
             <<",\n  \"language\":"<<json_string(c.language)<<",\"transcript_mode\":"
             <<json_string(c.mode.empty()?(mode.empty()?"verbatim":mode.front()):std::string_view(c.mode))<<",\"prompt_ids\":[";
         for (size_t i=0;i<prompt.size();++i) json<<(i?",":"")<<prompt[i];
