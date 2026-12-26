@@ -67,9 +67,71 @@ auth_header | curl -fsS -H @- "$BASE/audio/transcriptions" \
   -F model=pacetranscribe -F file=@speech.wav -F language=zh -F response_format=verbose_json
 ```
 
-### OpenClaw 内网接入
+### OpenClaw 同机接入
 
-在专用语音提供方中指定固定的内网 Base URL 和 PaceAPI 密钥。合成可使用 `pacespeech`、`灵小柔` 和 `opus`。转录使用 `pacetranscribe`，留空 `prompt`。如果 OpenClaw 的转录客户端报告 `SsrFBlockedError`，请仅为这个受信任的内网提供方设置 `request.allowPrivateNetwork = true`。不要更改全局网络策略，或把云端 API 密钥交给本地服务。
+在 OpenClaw 2026.7.1 实测。将 [OpenClaw 插件](../apps/paceapi/openclaw.mjs) 加载到与 PaceAPI 同一台 Mac、同一用户的网关。插件通过系统网卡核对服务地址，使用本地 `~/.config/siliconpace/api.key` 认证，不读取云端提供方的密钥。语音消息使用 Ogg/Opus，普通音频文件使用 MP3。
+
+把下列字段合并到现有配置。保留其他插件和模型，在 `plugins.allow` 和 `plugins.load.paths` 中追加条目。把示例路径替换为真实绝对路径，`host` 填 PaceAPI 监听的本机 IPv4。示例保留已配置的 OpenAI 和 Google 服务作为回退，按实际服务调整列表。
+
+```json
+{
+  "plugins": {
+    "allow": ["paceapi", "openai", "google"],
+    "load": { "paths": ["/path/to/siliconpace/apps/paceapi/openclaw.mjs"] },
+    "entries": {
+      "paceapi": {
+        "enabled": true,
+        "config": { "host": "127.0.0.1", "port": 8765, "directFallback": true }
+      }
+    }
+  },
+  "messages": {
+    "tts": {
+      "auto": "inbound",
+      "provider": "paceapi",
+      "timeoutMs": 60000,
+      "providers": { "paceapi": {}, "openai": {}, "google": {}, "siliconpace-local": {} }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "voiceModel": {
+        "primary": "paceapi/pacespeech",
+        "fallbacks": [
+          "openai/gpt-4o-mini-tts",
+          "google/gemini-3.1-flash-tts-preview",
+          "siliconpace-local/pacespeech"
+        ]
+      }
+    }
+  },
+  "tools": {
+    "media": {
+      "audio": {
+        "enabled": true,
+        "models": [
+          { "provider": "paceapi", "model": "pacetranscribe", "timeoutSeconds": 100 },
+          { "provider": "openai", "model": "gpt-4o-transcribe", "timeoutSeconds": 25 },
+          { "provider": "google", "timeoutSeconds": 25 },
+          { "provider": "siliconpace-local", "model": "pacetranscribe", "timeoutSeconds": 120 }
+        ]
+      }
+    }
+  }
+}
+```
+
+`inbound` 只为收到的语音消息自动生成语音回复。回退由 OpenClaw 控制。**如果配置云端回退，主服务失败时，文本或录音可能交给云端服务处理。**
+
+`directFallback` 默认关闭。启用后，`siliconpace-local` 可以在 HTTP 服务离线时直接调用本机的 Ming Q8 和 Full Q8_0 引擎。它复用同一套权重，需要可用的 Python 环境、原生可执行文件、Metal 和 FFmpeg。关闭该选项时也应移除 `siliconpace-local` 配置项。
+
+使用和网关相同版本的 CLI 校验配置与运行状态。以下命令仅在本机合成音频，不对外发送消息。
+
+```sh
+openclaw config validate
+openclaw gateway call tts.status --json
+openclaw gateway call tts.convert --params '{"text":"你好，今天下午三点开会。","channel":"telegram"}' --json
+```
 
 ### `POST /v1/audio/speech`
 

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import openclaw from '../apps/paceapi/openclaw.mjs';
 import { apiKey, createApi } from '../apps/paceapi/server.mjs';
 import { schedule } from '../apps/paceapi/engines.mjs';
 
@@ -171,4 +172,39 @@ test('timed-out inference releases the lane for the next client', async t => {
   const next = await say();
   assert.equal(next.status, 200);
   assert.deepEqual(Buffer.from(await next.arrayBuffer()), audio());
+});
+
+test('OpenClaw uses the local key, returns voice notes and propagates errors for fallback', async t => {
+  const { base, jobs } = await fixture(t);
+  const home = await mkdtemp(join(tmpdir(), 'pace-openclaw-'));
+  const previous = process.env.HOME;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    await rm(home, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  const folder = join(home, '.config', 'siliconpace');
+  await mkdir(folder, { recursive: true });
+  const key = join(folder, 'api.key');
+  await writeFile(key, 'test', { mode: 0o600 });
+  const tts = {}, asr = {};
+  const pluginConfig = { port: Number(new URL(base).port), directFallback: true };
+  openclaw.register({
+    pluginConfig,
+    registerSpeechProvider(p) { tts[p.id] = p; },
+    registerMediaUnderstandingProvider(p) { asr[p.id] = p; },
+  });
+  const req = { text: '早上好。', target: 'voice-note', apiKey: 'unused cloud credential' };
+  const note = await tts.paceapi.synthesize(req);
+  assert.equal(note.voiceCompatible, true);
+  assert.equal(note.audioBuffer.toString('ascii', 0, 4), 'OggS');
+  const transcript = await asr.paceapi.transcribeAudio({ buffer: note.audioBuffer, language: 'zh-CN' });
+  assert.deepEqual(transcript, { text: req.text, model: 'pacetranscribe' });
+  assert.ok(tts['siliconpace-local'] && asr['siliconpace-local']);
+  await writeFile(key, 'rotated');
+  await assert.rejects(tts.paceapi.synthesize(req), /HTTP 401/);
+  pluginConfig.host = 'example.invalid';
+  await assert.rejects(tts.paceapi.synthesize(req), /this Mac/);
+  assert.equal(jobs.length, 2);
 });
