@@ -28,6 +28,8 @@ def arguments(argv):
         p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE, help="local MLX cache")
         p.add_argument("--precision", choices=("bf16", "q8", "q4"), default="q8",
                        help="original, 8-bit affine (default), or mixed 4/8-bit")
+    prepare.add_argument("--prequantized", action="store_true",
+                         help="download a portable MLX q8 or mixed q4 bundle instead of BF16")
     prepare.add_argument("--verify-only", action="store_true",
                          help="verify checkpoint SHA-256 hashes without downloading or quantizing")
     text = generate.add_mutually_exclusive_group(required=True)
@@ -47,6 +49,8 @@ def arguments(argv):
         p.add_argument("--no-fast-flow", action="store_true", help="use uncompiled MLX denoising")
     generate.add_argument("--output-dir", type=Path, required=True, help="new directory for this synthesis")
     args = parser.parse_args(argv)
+    if args.command == "prepare" and args.prequantized and args.precision == "bf16":
+        parser.error("--prequantized requires --precision q8 or q4")
     if args.command != "prepare":
         if args.steps < 1:
             parser.error("--steps must be positive")
@@ -190,13 +194,19 @@ def execute(args):
     os.environ["HF_HUB_OFFLINE"] = "1"
     if args.command == "prepare":
         from scripts.fetch_ming_tts import fetch
-        fetch(args.model, args.verify_only)
+        if args.prequantized:
+            args.model = args.model / args.precision
+        fetch(args.model, args.verify_only, packed=args.precision if args.prequantized else None)
         if args.verify_only:
             return
     else:
         if args.command == "synthesize":
             check_destination(args.output_dir)
             text = read_text(args)
+        # A downloaded folder can live alongside the original BF16 source.
+        variant = args.model / args.precision
+        if args.precision != "bf16" and (variant / "model.safetensors").is_file():
+            args.model = variant
         if not (args.model / "model.safetensors").is_file():
             raise FileNotFoundError(f"No checkpoint at {args.model}. Run 'pacespeech prepare' first.")
 

@@ -9,18 +9,27 @@ PaceSpeech 在 Apple Silicon 上运行 [Ming-3.0-tts-0.5B Dense](https://github.
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target pacespeech
-build/pacespeech prepare
+build/pacespeech prepare --prequantized --precision q8
 ```
 
-构建生成启动器和共享采样库 `libsiliconpace_pace.dylib`。首次 `prepare` 使用 [uv.lock](../apps/pacespeech/uv.lock) 安装独立的 Python 3.12 环境，然后通过 [hf-mirror 上的固定版本](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 获取模型。程序逐个校验 [10 个文件的 SHA-256](../scripts/fetch_ming_tts.py)，校验通过才发布文件。遇到同名但校验失败的文件会停止并保留原件。
+构建生成启动器和共享采样库 `libsiliconpace_pace.dylib`。首次 `prepare` 使用 [uv.lock](../apps/pacespeech/uv.lock) 安装独立的 Python 3.12 环境。`--prequantized` 通过 hf-mirror 下载 [PaceSpeech 的预量化包](https://huggingface.co/k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech)，无需 BF16 原件或本地量化。程序按固定版本[逐项校验 SHA-256](../scripts/fetch_ming_tts.py)，遇到同名文件校验失败时停止并保留原件。
+
+```sh
+# 如需混合 Q4，准备和合成时均指定 q4。
+build/pacespeech prepare --prequantized --precision q4
+build/pacespeech prepare --prequantized --precision q4 --verify-only
+```
+
+也可以直接执行 `hf download k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech --include 'q8/*' --local-dir models/ming-3.0-tts-0.5b`。用 `--model` 指定其他下载目录时，传入包含 `q8/` 或 `q4/` 的父目录。`synthesize` 和 `worker` 优先加载对应子目录，也能直接读取单个精度目录。
 
 | 位置 | 内容 |
 | --- | --- |
-| `models/ming-3.0-tts-0.5b/` | 原始权重、配置、分词器和 MIT 许可证，合计约 3.00 GB |
+| `models/ming-3.0-tts-0.5b/q8/` 或 `q4/` | 含配置、分词器和 MIT 许可证的预量化包，分别约 1.15 GB 和 0.85 GB |
+| `models/ming-3.0-tts-0.5b/` | 可选的原始权重及配套文件，合计约 3.00 GB |
 | `apps/pacespeech/.venv/` | 独立的 Python 运行环境 |
 | `~/.cache/siliconpace/pacespeech/` | 按精度缓存的 MLX 权重和批处理统计 |
 
-`prepare --verify-only` 可离线重验全部源文件。三个子命令都接受 `--model` 和 `--cache-dir`。切换精度时，首次合成会从本地原件生成所需缓存，也可提前执行 `build/pacespeech prepare --precision q4`。保留原始目录，后续启动仍需读取配置、分词器并核对源文件标识。缓存写入使用文件锁和原子替换，命中时直接加载已打包的权重。
+如需 BF16 或自行量化，执行 `build/pacespeech prepare` 下载 [上游固定版本](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 并生成本机 Q8 缓存。此路径需保留原件以核对缓存标识。`prepare --verify-only` 离线重验原件。三个子命令都接受 `--model` 和 `--cache-dir`。
 
 ## 合成
 

@@ -274,7 +274,8 @@ export class Engines {
 
   async check() {
     await Promise.all([access(asr), access(model), access(python),
-      access(join(root, 'models/ming-3.0-tts-0.5b/model.safetensors')),
+      access(join(root, 'models/ming-3.0-tts-0.5b/q8/model.safetensors'))
+        .catch(() => access(join(root, 'models/ming-3.0-tts-0.5b/model.safetensors'))),
       access(join(root, 'build/libsiliconpace_pace.dylib'))]);
     if (this.aneDir) {
       await access(join(this.aneDir, 'encoder-m3500.mlmodelc'));

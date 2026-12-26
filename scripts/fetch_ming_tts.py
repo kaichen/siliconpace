@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fetch the MIT-licensed Ming-3.0-tts Dense checkpoint via hf-mirror."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os
@@ -12,6 +14,19 @@ REPO = "inclusionAI/Ming-3.0-tts-0.5B"
 REVISION = "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9"
 BASE_URL = f"https://hf-mirror.com/{REPO}/resolve/{REVISION}"
 DEFAULT_DIR = Path(__file__).resolve().parents[1] / "models/ming-3.0-tts-0.5b"
+
+PACKED_REPO = "k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech"
+PACKED_REVISION = "e97735f46a9e4e431320ce3437de3509242e1854"
+PACKED_SHA256 = {
+    "q8": {
+        "config.json": "65fcd7580b19d86c2aa14a434a269ec0765f9d3d15d9c52b5b1ddd51adbaa9bf",
+        "model.safetensors": "ae8e139e03af713ee437091dfc52f6f139d482de6afc19f3a1cea9c96a36dd55",
+    },
+    "q4": {
+        "config.json": "12a459a8ce236250489394fce540cb85626cd554bc70e165689404c4f1c214e0",
+        "model.safetensors": "4fdf81a9fcfe93e0fb927b9a79b7a3d28400213c0d04f33bf79adbf6777c9a88",
+    },
+}
 
 # LFS SHA-256 values and SHA-256 of the remaining Git blobs verified at REVISION.
 SHA256 = {
@@ -37,10 +52,19 @@ def verify(path: Path, expected: str) -> None:
         raise ValueError(f"SHA-256 mismatch for {path}, expected {expected}")
 
 
-def fetch(directory: Path, verify_only: bool = False) -> None:
+def fetch(directory: Path, verify_only: bool = False, *, packed: str | None = None) -> None:
+    files, base = SHA256, BASE_URL
+    if packed is not None:
+        if packed not in PACKED_SHA256:
+            raise ValueError("Prequantized Ming requires q8 or q4")
+        # Publish model.safetensors last so an interrupted download stays inactive.
+        files = {name: sha for name, sha in SHA256.items()
+                 if name not in ("campplus.onnx", "config.json", "model.safetensors")}
+        files.update(PACKED_SHA256[packed])
+        base = f"https://hf-mirror.com/{PACKED_REPO}/resolve/{PACKED_REVISION}/{packed}"
     if not verify_only:
         directory.mkdir(parents=True, exist_ok=True)
-    for name, expected in SHA256.items():
+    for name, expected in files.items():
         target = directory / name
         if verify_only or target.exists():
             verify(target, expected)
@@ -51,7 +75,7 @@ def fetch(directory: Path, verify_only: bool = False) -> None:
                     "curl", "--disable", "--proto", "=https", "--fail", "--location",
                     "--silent", "--show-error", "--retry", "4", "--retry-all-errors",
                     "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "90",
-                    "--output", tmp.name, f"{BASE_URL}/{name}",
+                    "--output", tmp.name, f"{base}/{name}",
                 ], check=True)
                 verify(Path(tmp.name), expected)
                 # Publish atomically without overwriting an existing model.

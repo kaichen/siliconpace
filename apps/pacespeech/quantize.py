@@ -95,12 +95,21 @@ def _load_original(model, source):
     model.load_weights(list(weights.items()), strict=True)
 
 
-def _packed(model, source, config, precision, cache_dir, plan):
+def _apply_plan(model, precision, plan, packed_weights):
     def predicate(name, layer):
         if name in plan:
             return {"bits": plan[name], "group_size": _GROUP_SIZE, "mode": "affine"}
         return False
 
+    if precision == "q4":
+        _allocate_decoder(model, plan, packed_weights)
+    # A published bundle and a local cache hit share the same MLX layout.
+    nn.quantize(model, class_predicate=predicate)
+    if packed_weights is not None:
+        model.load_weights(list(packed_weights.items()), strict=True)
+
+
+def _packed(model, source, config, precision, cache_dir, plan):
     stamp = _stamp(source)
     identity = [2, version("mlx"), version("mlx-audio"), str(source), stamp, config,
                 precision, "affine", _GROUP_SIZE, plan]
@@ -119,14 +128,8 @@ def _packed(model, source, config, precision, cache_dir, plan):
         hit = target.is_file() and lock.read() == json.dumps(_stamp(target))
         if not hit:
             _load_original(model, source)
-        packed_weights = mx.load(str(target)) if hit else None
-        if precision == "q4":
-            _allocate_decoder(model, plan, packed_weights)
-        # On hits the lazy placeholder weights are replaced before evaluation.
-        nn.quantize(model, class_predicate=predicate)
-        if hit:
-            model.load_weights(list(packed_weights.items()), strict=True)
-        else:
+        _apply_plan(model, precision, plan, mx.load(str(target)) if hit else None)
+        if not hit:
             with TemporaryDirectory(dir=cache_dir) as tmp:
                 packed = Path(tmp) / target.name
                 model.save_weights(str(packed))
@@ -147,6 +150,12 @@ def load_ming(model_dir: Path, precision: str, cache_dir: Path):
     config = json.loads((root / "config.json").read_text())
     if not isinstance(config, dict) or config.get("model_type") != "dense":
         raise ValueError(f"Expected a Ming-3.0 Dense checkpoint in {root}")
+    bundle = config.get("siliconpace")
+    if bundle is not None:
+        if not isinstance(bundle, dict) or bundle.get("format") != "ming-mlx-v1":
+            raise ValueError("Unsupported PaceSpeech checkpoint format")
+        if precision == "bf16" or bundle.get("precision") != precision:
+            raise ValueError(f"Expected a {precision} checkpoint in {root}")
     model = Model(config)
     if not model.ming3:
         raise ValueError("Expected a Ming-3.0 Dense checkpoint")
@@ -160,7 +169,10 @@ def load_ming(model_dir: Path, precision: str, cache_dir: Path):
         _load_original(model, source)
     else:
         plan = _plan(model, precision)
-        target, hit = _packed(model, source, config, precision, Path(cache_dir), plan)
+        if bundle is not None:
+            _apply_plan(model, precision, plan, mx.load(str(source)))
+        else:
+            target, hit = _packed(model, source, config, precision, Path(cache_dir), plan)
     model.eval()
     weights = tree_flatten(model.parameters())
     mx.eval([w for _, w in weights])
@@ -184,6 +196,7 @@ def load_ming(model_dir: Path, precision: str, cache_dir: Path):
         "group_size": _GROUP_SIZE if plan else None,
         "cache_path": str(target) if target else None,
         "cache_hit": hit,
+        "prequantized": bundle is not None,
         "weight_bytes": sum(w.nbytes for _, w in weights),
         "vae_q8_layers": {k: sorted(v) for k, v in vae_q8.items()} if vae_q8 else None,
         "quantized_layers": dict(Counter(map(str, plan.values()))),

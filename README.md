@@ -75,12 +75,12 @@ Worker 读取本机可信的 JSONL。首行 `status=ready` 给出模型和 Metal
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target pacespeech
-build/pacespeech prepare
+build/pacespeech prepare --prequantized --precision q8
 build/pacespeech synthesize --text '早上好，今天的阳光很好，我们一起去公园散步吧。' \
   -l zh --voice 灵小柔 --pace balanced --output-dir runs/speech-demo
 ```
 
-首次 `prepare` 通过 [hf-mirror](https://hf-mirror.com/inclusionAI/Ming-3.0-tts-0.5B/tree/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9) 获取固定版本，校验 SHA-256 并在本机生成 Q8 缓存。之后可离线合成。使用 `--precision bf16` 对照原精度，或用 `--precision q4` 启用混合 4/8 位量化。程序根据实际生成耗时和可用的 GPU 功耗数据选择批大小。
+[Hugging Face 上的 PaceSpeech 权重](https://huggingface.co/k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech) 可免登录下载。上面的命令只取 Q8 包（约 1.15 GB），校验 SHA-256 后即可离线合成。使用混合 Q4（约 0.85 GB）时，准备和合成都传 `--precision q4`。如需 BF16 原件或本地量化，运行 `build/pacespeech prepare`。程序根据实际生成耗时和可用的 GPU 功耗数据选择批大小。
 
 每次使用新输出目录。`speech.wav` 是 44.1 kHz 单声道 PCM 音频，`run.json` 记录原文、音色、权重、各批耗时和实时率（RTF）。
 

@@ -68,6 +68,28 @@ class MingQuantization(unittest.TestCase):
         self.assertTrue(mx.array_equal(cached.model.model.layers[2].mlp(x),
                                        mixed.model.model.layers[2].mlp(x)))
 
+    def test_portable_bundles_load_without_source_or_local_repacking(self):
+        for precision in ("q4", "q8"):
+            with self.subTest(precision=precision):
+                _, info = self.load(precision)
+                folder = self.root / precision
+                folder.mkdir()
+                config = json.loads((self.root / "config.json").read_text())
+                config["siliconpace"] = {"format": "ming-mlx-v1", "precision": precision}
+                (folder / "config.json").write_text(json.dumps(config))
+                Path(info["cache_path"]).rename(folder / "model.safetensors")
+                with patch.object(quantize, "_load_original", side_effect=AssertionError), \
+                     patch.object(quantize, "_packed", side_effect=AssertionError):
+                    _, ready = quantize.load_ming(folder, precision, self.root / "unused")
+                    self.assertTrue(ready["prequantized"])
+                    self.assertFalse((self.root / "unused").exists())
+                    for field in ("quantized_layers", "weight_bytes", "vae_q8_layers"):
+                        self.assertEqual(info[field], ready[field])
+                    with self.assertRaisesRegex(ValueError, "Expected a"):
+                        quantize.load_ming(folder, "q8" if precision == "q4" else "q4", self.cache)
+                    with self.assertRaisesRegex(ValueError, "Expected a"):
+                        quantize.load_ming(folder, "bf16", self.cache)
+
     def test_repair_corrupt_cache_and_invalidate_replaced_source(self):
         _, first = self.load("q8")
         Path(first["cache_path"]).write_bytes(b"truncated")

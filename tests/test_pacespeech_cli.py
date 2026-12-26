@@ -74,6 +74,19 @@ class SpeechCliTest(unittest.TestCase):
         self.enterContext(patch("apps.pacespeech.pace.load_library", return_value=None))
         self.enterContext(redirect_stdout(io.StringIO()))
 
+    def test_prepare_and_synthesis_select_the_same_prequantized_folder(self):
+        variant = self.root / "q8"
+        args = cli.arguments(["prepare", "--model", str(self.root), "--prequantized"])
+        with patch("scripts.fetch_ming_tts.fetch") as fetch:
+            cli.execute(args)
+        fetch.assert_called_once_with(variant, False, packed="q8")
+        self.assertEqual(self.load.call_args.args[0], variant)
+        variant.mkdir()
+        (variant / "model.safetensors").touch()
+        self.batch.return_value = [np.array([0.2]), np.array([0.3])]
+        cli.execute(self.args)
+        self.assertEqual(self.load.call_args.args[0], variant)
+
     def test_utf8_stable_seeds_pcm_clipping_metadata_and_no_overwrite(self):
         self.batch.return_value = [np.array([0.2, 1.2]), np.array([-1.1])]
         cli.execute(self.args)

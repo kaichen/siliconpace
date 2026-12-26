@@ -9,14 +9,14 @@ PaceAPI 在一台 Apple Silicon Mac 上提供语音合成与录音转录。浏�
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target pacetranscribe pacespeech --parallel 4
-build/pacespeech prepare --precision q8
+build/pacespeech prepare --prequantized --precision q8
 npm ci --prefix apps/paceapi --ignore-scripts
 npm test --prefix apps/paceapi
 node apps/paceapi/server.mjs --check
 node apps/paceapi/server.mjs
 ```
 
-首次准备 Ming 权重时使用 hf-mirror。首次启动服务时自动生成 `~/.config/siliconpace/api.key`，权限为 `0600`，重启后继续使用。可通过 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不将密钥写入浏览器存储。
+首次准备时下载 [Ming 预量化 Q8 包](PACESPEECH.md#首次准备)。已有本地 Q8 缓存和原件的用户可跳过此步。首次启动服务时自动生成 `~/.config/siliconpace/api.key`，权限为 `0600`，重启后继续使用。可通过 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不将密钥写入浏览器存储。
 
 默认只监听 `127.0.0.1:8765`。使用 `--host` 指定服务机的内网 IPv4，使用 `--port` 修改端口。网页和 `GET /health` 无需认证。所有 `/v1` 请求都需要 `Authorization: Bearer <API_KEY>`。服务使用 HTTP，只应在可信网络中使用。不要将端口映射到公网。
 
