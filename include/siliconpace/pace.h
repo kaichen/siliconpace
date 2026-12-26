@@ -28,6 +28,8 @@ typedef struct sp_pace_sample {
 /* One caller per meter. Creation takes the initial snapshot. */
 #define SP_PACE_API __attribute__((visibility("default")))
 SP_PACE_API sp_pace_meter* sp_pace_create(void);
+/* Reuse the subscription for a new task. Drop idle time and previous pressure. */
+SP_PACE_API void sp_pace_reset(sp_pace_meter* meter);
 SP_PACE_API void sp_pace_destroy(sp_pace_meter* meter);
 /* Returns 1 for a new interval (at most 10 Hz), otherwise 0 and leaves out unchanged.
    Pass cumulative GPU seconds since the last successful read, or -1 if unknown. */

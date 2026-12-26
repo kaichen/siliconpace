@@ -21,7 +21,9 @@ def arguments(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("prepare", help="fetch or verify the pinned checkpoint via hf-mirror")
     generate = commands.add_parser("synthesize", help="write speech.wav and run.json offline")
-    for p in (prepare, generate):
+    worker = commands.add_parser("worker", help="load once and synthesize JSONL requests from stdin")
+    worker.set_defaults(language="auto", voice=None, instruct=None)
+    for p in (prepare, generate, worker):
         p.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="local Ming checkpoint directory")
         p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE, help="local MLX cache")
         p.add_argument("--precision", choices=("bf16", "q8", "q4"), default="q8",
@@ -35,16 +37,17 @@ def arguments(argv):
     delivery.add_argument("--voice", help="built-in Ming voice, e.g. 灵小柔, 灵楷, US_Emma or UK_George")
     delivery.add_argument("--instruct", help="free-form delivery instruction")
     generate.add_argument("-l", "--language", choices=LANGUAGES, default="auto")
-    generate.add_argument("--steps", type=int, default=10, help="diffusion steps per patch (default 10)")
-    generate.add_argument("--seed", type=int, default=42)
-    generate.add_argument("--pace", choices=("eco", "balanced", "max"), default="balanced",
-                          help="GPU/CPU budget (default balanced, always honors thermal pressure)")
-    generate.add_argument("--batch-size", choices=("auto", "1", "2", "4"), default="auto",
-                          help="adaptive fragment scheduling (default) or fixed concurrency")
-    generate.add_argument("--no-fast-flow", action="store_true", help="use uncompiled MLX denoising")
+    for p in (generate, worker):
+        p.add_argument("--steps", type=int, default=10, help="diffusion steps per patch (default 10)")
+        p.add_argument("--seed", type=int, default=42)
+        p.add_argument("--pace", choices=("eco", "balanced", "max"), default="balanced",
+                       help="GPU/CPU budget (default balanced, always honors thermal pressure)")
+        p.add_argument("--batch-size", choices=("auto", "1", "2", "4"), default="auto",
+                       help="adaptive fragment scheduling (default) or fixed concurrency")
+        p.add_argument("--no-fast-flow", action="store_true", help="use uncompiled MLX denoising")
     generate.add_argument("--output-dir", type=Path, required=True, help="new directory for this synthesis")
     args = parser.parse_args(argv)
-    if args.command == "synthesize":
+    if args.command != "prepare":
         if args.steps < 1:
             parser.error("--steps must be positive")
         if not 0 <= args.seed < 2**32:
@@ -67,20 +70,17 @@ def choose_voice(text, language):
     return "US_Emma"
 
 
-def render(args, text, model, info, directory):
+def render(args, text, model, info, directory, compiled, pace):
     import mlx.core as mx
     import numpy as np
     from .batch import generate_batch
-    from .fast_flow import install_fast_flow
     from .runtime import MingRuntime, prepare_prompt, split_text
-    from .pace import Pace
     from .scheduler import BatchPlanner
 
     runtime = MingRuntime(model)
     voice = args.voice if args.instruct is not None or args.voice is not None else choose_voice(text, args.language)
     prompt = prepare_prompt(model, voice, args.instruct, args.language)
     fragments = split_text(text)
-    compiled = not args.no_fast_flow and install_fast_flow(model)
     device = mx.device_info()["device_name"]
     adaptive = args.batch_size == "auto"
     planner = BatchPlanner(args.cache_dir, device=device, model=info, steps=args.steps,
@@ -88,7 +88,7 @@ def render(args, text, model, info, directory):
     timings = []
     clipped = samples = cursor = 0
     peak = 0.0
-    with Pace(args.pace) as pace, wave.open(str(directory / "speech.wav"), "wb") as out:
+    with wave.open(str(directory / "speech.wav"), "wb") as out:
         start = perf_counter()
         runtime.checkpoint = pace.checkpoint
         out.setparams((1, 2, runtime.sample_rate, 0, "NONE", "not compressed"))
@@ -149,6 +149,36 @@ def render(args, text, model, info, directory):
     }
 
 
+def check_destination(dest):
+    if "\0" in str(dest):
+        raise ValueError("Invalid output directory")
+    if os.path.lexists(dest):
+        raise FileExistsError(f"Output directory already exists: {dest}")
+
+
+def publish(work, dest):
+    # Darwin rename can replace an empty directory created during rendering.
+    # Use the same atomic exclusive rename as PaceTranscribe.
+    import ctypes
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    if rename(os.fsencode(work), os.fsencode(dest), 0x00000004):  # RENAME_EXCL
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dest)
+
+
+def synthesize(args, text, model, info, compiled, pace, start, load_time):
+    dest = args.output_dir
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".pacespeech-", dir=dest.parent) as tmp:
+        work = Path(tmp)
+        report = render(args, text, model, info, work, compiled, pace)
+        report.update(load_s=load_time, total_s=perf_counter() - start, status="complete")
+        (work / "run.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        publish(work, dest)
+    return report
+
+
 def execute(args):
     start = perf_counter()
     # No network access from tokenizers or inference. Only prepare invokes curl.
@@ -159,10 +189,9 @@ def execute(args):
         if args.verify_only:
             return
     else:
-        dest = args.output_dir
-        if os.path.lexists(dest):
-            raise FileExistsError(f"Output directory already exists: {dest}")
-        text = read_text(args)
+        if args.command == "synthesize":
+            check_destination(args.output_dir)
+            text = read_text(args)
         if not (args.model / "model.safetensors").is_file():
             raise FileNotFoundError(f"No checkpoint at {args.model}. Run 'pacespeech prepare' first.")
 
@@ -174,14 +203,26 @@ def execute(args):
         print(json.dumps(info, indent=2))
         return
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".pacespeech-", dir=dest.parent) as tmp:
-        work = Path(tmp)
-        report = render(args, text, model, info, work)
-        report.update(load_s=load_time, total_s=perf_counter() - start, status="complete")
-        (work / "run.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        work.rename(dest)
-    print(f"{dest / 'speech.wav'} · {report['audio_s']:.2f}s audio · "
+    from .fast_flow import install_fast_flow
+    from .pace import Pace
+    compiled = not args.no_fast_flow and install_fast_flow(model)
+    with Pace(args.pace) as pace:
+        if args.command == "worker":
+            import mlx.core as mx
+            from .worker import serve
+
+            def process(request):
+                started = perf_counter()
+                check_destination(request.output_dir)
+                mx.reset_peak_memory()
+                pace.reset(request.pace)
+                return synthesize(request, read_text(request), model, info, compiled, pace, started, 0.0)
+
+            ready = dict(load_s=load_time, compiled_flow=compiled, precision=args.precision)
+            return serve(args, ready, process)
+
+        report = synthesize(args, text, model, info, compiled, pace, start, load_time)
+    print(f"{args.output_dir / 'speech.wav'} · {report['audio_s']:.2f}s audio · "
           f"{report['generation_s']:.2f}s generation · RTF {report['rtf']:.3f}")
 
 

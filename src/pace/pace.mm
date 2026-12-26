@@ -127,6 +127,13 @@ struct sp_pace_meter {
 sp_pace_meter* sp_pace_create(void) {
     @autoreleasepool { return new(std::nothrow) sp_pace_meter; }
 }
+void sp_pace_reset(sp_pace_meter* meter) {
+    if (!meter) return;
+    @autoreleasepool {
+        meter->last=meter->counters.snapshot();
+        meter->pressure={};
+    }
+}
 void sp_pace_destroy(sp_pace_meter* meter) {
     @autoreleasepool { delete meter; }
 }

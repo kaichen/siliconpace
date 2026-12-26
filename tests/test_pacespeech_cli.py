@@ -105,3 +105,84 @@ class SpeechCliTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty"):
             cli.execute(self.args)
         self.load.assert_not_called()
+
+    def worker(self, requests, *flags):
+        args = cli.arguments([
+            "worker", "--model", str(self.root), "--cache-dir", str(self.root), *flags,
+        ])
+        source = io.StringIO("".join(
+            (line if isinstance(line, str) else json.dumps(line)) + "\n" for line in requests
+        ))
+        output = io.StringIO()
+        with patch("sys.stdin", source), redirect_stdout(output):
+            cli.execute(args)
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_worker_reuses_compiled_model_and_resets_request_options(self):
+        second = self.root / "second"
+        self.batch.return_value = [np.array([0.2]), np.array([0.3])]
+        with (patch("apps.pacespeech.fast_flow.install_fast_flow", return_value=True) as install,
+              patch("apps.pacespeech.pace.load_library") as load_meter):
+            lib = load_meter.return_value
+            lib.sp_pace_read.return_value = 0
+            lib.sp_pace_budget.return_value = 1.0
+            ready, a, b = self.worker([
+                dict(id=9, text="Hello!", output_dir=str(self.dest), language="en",
+                     instruct="Read slowly", seed=2**32 - 1, steps=5, batch_size=2, pace="max"),
+                dict(id="二", text="你好！", output_dir=str(second)),
+            ], "--pace", "eco", "--seed", "7")
+        self.load.assert_called_once()
+        install.assert_called_once_with(self.load.return_value[0])
+        lib.sp_pace_create.assert_called_once()
+        self.assertEqual(lib.sp_pace_reset.call_count, 2)
+        lib.sp_pace_destroy.assert_called_once_with(lib.sp_pace_create.return_value)
+        self.assertEqual((ready["status"], ready["compiled_flow"]), ("ready", True))
+        self.assertEqual([a["id"], b["id"]], [9, "二"])
+        self.assertEqual([call.kwargs["seeds"] for call in self.batch.call_args_list],
+                         [[2**32 - 1, 0], [7, 8]])
+        for reply in (a, b):
+            self.assertEqual(reply["status"], "complete")
+            path = Path(reply["output_dir"])
+            self.assertTrue((path / "speech.wav").is_file())
+            report = json.loads((path / "run.json").read_text())
+            self.assertEqual(report["load_s"], 0)
+            self.assertTrue(report["compiled_flow"])
+            self.assertEqual(report["generation_s"], reply["generation_s"])
+            if reply is a:
+                self.assertIsNone(report["voice"])
+                self.assertEqual(report["instruct"], "Read slowly")
+                self.assertEqual((report["steps"], report["pace"]["mode"]), (5, "max"))
+            else:
+                self.assertIsNone(report["instruct"])
+                self.assertEqual(report["voice"], "灵小柔")
+                self.assertEqual((report["steps"], report["pace"]["mode"]), (10, "eco"))
+
+    def test_worker_recovers_from_bad_requests_and_failed_render(self):
+        req = dict(text="hello", output_dir=str(self.dest), voice="US_Emma")
+        self.batch.side_effect = [RuntimeError("failed render"), [np.ones(2), np.ones(2)]]
+        ready, *responses = self.worker([
+            "{", [], {**req, "id": "invalid", "seed": True}, {**req, "steps": 0},
+            {**req, "instruct": "slow"}, {**req, "precision": "q4"}, {**req, "text": " "},
+            {**req, "id": "failed"}, req, {**req, "id": "duplicate"},
+        ], "--no-fast-flow")
+        self.assertFalse(ready["compiled_flow"])
+        self.assertEqual([r["status"] for r in responses], ["error"] * 8 + ["complete", "error"])
+        self.assertEqual(responses[2]["id"], "invalid")
+        self.assertEqual(responses[-3]["error"], "failed render")
+        self.assertIsNone(responses[-2]["id"])
+        self.assertIn("already exists", responses[-1]["error"])
+        self.assertFalse(json.loads((self.dest / "run.json").read_text())["compiled_flow"])
+        self.assertEqual(self.batch.call_count, 2)
+        self.load.assert_called_once()
+        self.assertFalse(list(self.root.glob(".pacespeech-*")))
+
+    def test_publish_preserves_directory_created_during_render(self):
+        def concurrent_writer(*args, **kwargs):
+            self.dest.mkdir()
+            return [np.ones(2), np.ones(2)]
+
+        self.batch.side_effect = concurrent_writer
+        with self.assertRaises(FileExistsError):
+            cli.execute(self.args)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertFalse(list(self.root.glob(".pacespeech-*")))

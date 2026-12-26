@@ -24,6 +24,8 @@ def load_library():
         lib = ct.CDLL(path)
         lib.sp_pace_create.argtypes = []
         lib.sp_pace_create.restype = ct.c_void_p
+        lib.sp_pace_reset.argtypes = [ct.c_void_p]
+        lib.sp_pace_reset.restype = None
         lib.sp_pace_destroy.argtypes = [ct.c_void_p]
         lib.sp_pace_destroy.restype = None
         lib.sp_pace_read.argtypes = [ct.c_void_p, ct.c_double, ct.POINTER(Sample)]
@@ -37,10 +39,14 @@ def load_library():
 
 class Pace:
     def __init__(self, mode):
-        self.mode = mode
         self.lib = load_library()
         self.meter = None
-        self.budget = .8 if mode == "eco" else 1.
+        self._clear(mode)
+
+    def _clear(self, mode):
+        self.mode = mode
+        self.budget = (self.lib.sp_pace_budget(MODES[mode], 0)
+                       if self.lib else (.8 if mode == "eco" else 1.))
         self.wait_s = 0.
         self.pressure = self.pressured = self.samples = 0
         self.peak = None
@@ -48,10 +54,16 @@ class Pace:
         self.totals = {name: 0. for name in RATES}
         self.durations = self.totals.copy()
 
+    def reset(self, mode):
+        """Start a fresh request without rebuilding the IOReport subscription."""
+        if self.meter:
+            self.lib.sp_pace_reset(self.meter)
+        self._clear(mode)
+        self.last = perf_counter()
+
     def __enter__(self):
         if self.lib:
             self.meter = self.lib.sp_pace_create()
-            self.budget = self.lib.sp_pace_budget(MODES[self.mode], 0)
         self.last = perf_counter()
         return self
 

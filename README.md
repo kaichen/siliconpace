@@ -69,6 +69,8 @@ build/pacespeech synthesize --text '早上好，今天的阳光很好，我们�
 
 每次使用新输出目录。`speech.wav` 是 44.1 kHz 单声道 PCM 音频，`run.json` 记录原文、音色、权重、各批耗时和实时率（RTF）。
 
+同一个进程需要连续合成多段文本时，使用 [`build/pacespeech worker`](docs/PACESPEECH.md#常驻-worker)。每行输入一个 JSON 请求，Worker 保留模型和已编译的扩散图，每条请求单独写入输出目录。关闭标准输入即可退出。
+
 ## 测试
 
 ```sh

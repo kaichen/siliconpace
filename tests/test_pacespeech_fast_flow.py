@@ -35,6 +35,11 @@ class FastFlowTest(unittest.TestCase):
         self.assertTrue(mx.array_equal(rng, next_rng).item())
 
     def test_compiled_trajectory_and_aggregator_match_ming(self):
+        for packed in (False, True):
+            with self.subTest(fast_projections=packed):
+                self._check_trajectory(packed)
+
+    def _check_trajectory(self, packed):
         mx.random.seed(19)
         flow = FlowLoss(z_channels=8, llm_cond_dim=16, ming3_sampling=True,
                         hidden_size=64, depth=2, num_heads=2)
@@ -48,24 +53,34 @@ class FastFlowTest(unittest.TestCase):
         model = SimpleNamespace(ming3=True, training=False, flowloss=flow,
                                 linear_proj_audio=agg)
 
-        def sample(batch, cfg):
+        def sample(batch, cfg, steps):
             z = mx.random.normal((batch, 1, 16), dtype=mx.bfloat16)
             history = mx.random.normal((batch, 1, 8), dtype=mx.bfloat16)
-            y, trajectory = flow.sample(z, history, cfg=cfg)
+            y, trajectory = flow.sample(z, history, cfg=cfg, steps=steps)
             return mx.stack(trajectory), model.linear_proj_audio(y)
+
+        # One long-lived worker may alternate custom and standard schedules.
+        cases = ((4, 2., 10), (1, 0., 5), (4, 1., 10))
 
         def run():
             mx.random.seed(53)
-            values = [sample(batch, cfg) for batch, cfg in ((4, 2.), (1, 0.), (4, 1.))]
+            values = [sample(*params) for params in cases]
             mx.eval(values)
             return values
 
         expected = run()
-        self.assertTrue(install_fast_flow(model))
-        for ref, actual in zip(expected, run()):
+        self.assertTrue(install_fast_flow(model, fast_projections=packed))
+        for (_, _, steps), ref, actual in zip(cases, expected, run(), strict=True):
             for x, y in zip(ref, actual):
                 self.assertEqual(x.dtype, y.dtype)
-                self.assertTrue(mx.array_equal(x, y).item())
+                self.assertEqual(x.shape, y.shape)
+                if packed and steps == 10:
+                    target = x.astype(mx.float32).flatten()
+                    delta = target - y.astype(mx.float32).flatten()
+                    relative = mx.linalg.norm(delta) / mx.linalg.norm(target)
+                    self.assertLess(relative.item(), 0.03)
+                else:
+                    self.assertTrue(mx.array_equal(x, y).item())
 
 
 if __name__ == "__main__":
