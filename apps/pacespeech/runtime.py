@@ -113,14 +113,14 @@ class MingRuntime:
         yield from self._generate(split_text(text), prompt, steps)
 
     def generate_fragment(
-        self, fragment: str, *, prompt: dict, seed: int, steps: int
+        self, fragment: str, *, prompt: dict, seed: int, steps: int, stream=None
     ) -> np.ndarray:
         """Generate one already segmented fragment, including any retries."""
         mx.random.seed(seed)
-        parts = list(self._generate([fragment], prompt, steps))
+        parts = list(self._generate([fragment], prompt, steps, stream))
         return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
-    def _generate(self, fragments, prompt, steps):
+    def _generate(self, fragments, prompt, steps, stream=None):
         pending = fragments[::-1]
         while pending:
             fragment = pending.pop()
@@ -136,6 +136,12 @@ class MingRuntime:
                 if stopped:
                     yield self.decode(latents)
                     break
+                if stream:
+                    stream.progress(len(latents), [latents], [False])
             else:
+                if stream and stream.sent:
+                    raise RuntimeError("Cannot retry a sentence after streaming its prefix")
+                # A split may yield several pieces. Publish their concatenation once.
+                stream = None
                 left, right = _bisect(fragment)
                 pending.extend((right, left))

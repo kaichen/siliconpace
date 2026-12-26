@@ -36,8 +36,8 @@ class AnePacing {
     using Millis=std::chrono::duration<double,std::milli>;
 public:
     enum class Stage {cross,encode,decode};
-    explicit AnePacing(sp_pace_mode mode=SP_PACE_BALANCED,bool adaptive=true)
-        : mode_(mode),adaptive_(adaptive) {}
+    explicit AnePacing(sp_pace_mode mode=SP_PACE_BALANCED,bool adaptive=true,bool reused_ane=false)
+        : mode_(mode),adaptive_(adaptive),probe_(reused_ane && adaptive && mode==SP_PACE_MAX) {}
     bool adaptive() const {return adaptive_;}
     bool yielding() const {return cpu_scale()<1.;}
     // Only the serial Mel producer calls this, after publishing its result.
@@ -91,6 +91,7 @@ public:
         if (prior.decode_duty>0) decode_=std::lerp(decode_,prior.decode_duty,.25);
     }
     bool seeded() const {return prior_.service_ms>0;}
+    bool can_expand() const {return !probe_ || full_rate();}
     void active(bool value) {active_.store(value);}
     void observe(Time start,Time end,size_t requests) {
         if (end<=last_ || end<=start) return;
@@ -183,6 +184,9 @@ public:
     double duty(Stage stage) const {return gpu_scale()*overlap_duty(stage);}
     double overlap_duty(Stage stage) const {
         if (stage==Stage::cross || !active_.load()) return 1;
+        // An idle, nominal system may spend unused GPU time while a resident
+        // ANE keeps its delivery rate. The thermal/foreground budget still applies.
+        if (full_rate()) return 1;
         const double target=stage==Stage::encode ? encode_ : decode_;
         const double loss=slowdown_.load();
         // A long gap between bursts can put Metal into a lower clock state.
@@ -240,10 +244,20 @@ public:
     size_t samples=0,power_samples=0;
 private:
     double cpu_scale() const {return sp_pace_budget(mode_,pressure_.load());}
+    bool full_rate() const {
+        // Pre-existing CPU traffic need not trigger a surge detector. When
+        // it exceeds the ANE traffic, slow deliveries are poor evidence of
+        // spare GPU capacity. Compare traffic only over measured intervals.
+        const auto& cpu=stats.cpu;
+        const auto& ane=stats.ane;
+        const bool crowded=cpu.time>0 && ane.time>0 && cpu.sum*ane.time>ane.sum*cpu.time;
+        return steady_.load() && stats.thermal_peak==0 && !pressure_.load() && !crowded;
+    }
     double gpu_scale() const {
         // Protect concurrent predictions even without foreground pressure.
         // The CPU producer and the Metal-only tail retain the requested mode.
-        const bool limited=adaptive_ && mode_==SP_PACE_BALANCED && active_.load();
+        const bool limited=adaptive_ && active_.load() &&
+            (mode_==SP_PACE_BALANCED || (probe_ && !full_rate()));
         return sp_pace_budget(limited ? SP_PACE_ECO : mode_,pressure_.load());
     }
     // Only overlapping commands contribute to the next recording's share.
@@ -268,7 +282,16 @@ private:
         const double loss=std::max(0.,smoothed_/baseline_-1.);
         const double old=slowdown_.load();
         // Back off on the first large stall, recover over several pairs.
-        const double error=std::max(loss,value/baseline_-1.05);
+        constexpr double tolerance=1.05;
+        const double error=std::max(loss,value/baseline_-tolerance);
+        if (probe_) {
+            // Keep an independent fast reference. A prolonged stall must not
+            // become the new baseline for resuming full-rate submissions.
+            if (!fastest_ || smoothed_<fastest_) fastest_=smoothed_;
+            const bool on_time=std::max(value,smoothed_)<=tolerance*fastest_;
+            stable_intervals_=on_time ? stable_intervals_+1 : 0;
+            steady_.store(stable_intervals_>=4);
+        }
         slowdown_.store(std::clamp(.6*error,std::max(0.,old-.012),std::min(.08,old+.04)));
         const auto stage=stage_.load();
         if (stage==Stage::cross) return;
@@ -286,7 +309,10 @@ private:
     size_t issued_=0,finished_decisions_=0,longest_=0,encode_intervals_=0,decode_intervals_=0;
     double baseline_=0,while_encoding_=0,while_decoding_=0,step_ms_=0,active_power_=0;
     const sp_pace_mode mode_;
-    const bool adaptive_;
+    const bool adaptive_,probe_;
+    std::atomic<bool> steady_{false};
+    double fastest_=0;
+    size_t stable_intervals_=0;
     std::atomic<uint32_t> pressure_{0};
     std::unique_ptr<sp_pace_meter,decltype(&sp_pace_destroy)> meter_{nullptr,&sp_pace_destroy};
     double watts_=0,busy_=0,active_ms_=0;

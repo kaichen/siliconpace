@@ -48,9 +48,36 @@ std::vector<EncoderJob::Route> read_ane_replay(const char* path) {
     if (routes.empty() || !input.eof()) throw std::runtime_error("empty or unreadable Core ML routing replay");
     return routes;
 }
-}
 
-void transcribe(const RunConfig& c) {
+// Keep the GGUF mapping alive longer than all borrowed tensor views. A worker
+// is pinned to one configuration. Each job owns its KV, arenas and telemetry.
+struct MetalAssets {
+    Device device;
+    Pipelines pipelines;
+    Weights weights;
+    MetalAssets(const RunConfig& c,const Cohere& model)
+        : pipelines(device,c.shader_cache,&model,c.nano_arena,c.materialize_logits,c.profile=="throughput"),
+          weights(device,model.gguf) {}
+};
+
+struct Session {
+    Cohere model;
+    Tokenizer tokenizer;
+    FileDigest model_hash,engine_hash;
+    double hash_ms,exe_hash_ms;
+    std::optional<MetalAssets> metal;
+    std::unique_ptr<AneEncoder> ane;
+    explicit Session(const RunConfig& c) : model(c.model),tokenizer(model.gguf,model.vocab) {
+        auto tick=Clock::now();
+        model_hash=sha256_file(c.model,c.verify_hash);
+        hash_ms=milliseconds(tick);
+        tick=Clock::now();
+        engine_hash=executable_sha256(c.verify_hash);
+        exe_hash_ms=milliseconds(tick);
+    }
+};
+
+void run_transcription(const RunConfig& c,Session* resident) {
     @autoreleasepool {
         const auto start=Clock::now();
         Writers out(c.output,c.source,c.segments,c.bench);
@@ -62,7 +89,9 @@ void transcribe(const RunConfig& c) {
             if (c.bench && memory.peak_footprint>prior) footprint_peak_stages.emplace_back(stage,memory.peak_footprint);
         };
         if (c.bench) sample_memory("entry");
-        Cohere model(c.model);
+        std::optional<Session> single;
+        Session& session=resident ? *resident : single.emplace(c);
+        auto& model=session.model;
         const bool adaptive=c.ane==AneMode::adaptive;
         const bool bounded=c.nano_arena!=0;
         const bool mixed=c.ane!=AneMode::off;
@@ -72,18 +101,18 @@ void transcribe(const RunConfig& c) {
             throw std::runtime_error("--ane-adaptive requires Full Q8_0, Q4_0 or Q3_K and --profile throughput");
         if (mixed && (bounded || model.d!=AneEncoder::width || model.encoder.size()!=48))
             throw std::runtime_error("the ANE bucket is defined for the Full 48-layer encoder");
-        Tokenizer tokenizer(model.gguf,model.vocab);
+        const auto& tokenizer=session.tokenizer;
         const auto prompt=tokenizer.prompt(c.language,c.mode);
-        PcmReader pcm(c.input);
+        PcmReader pcm(c.input,c.pcm_only);
         Chunker chunks(pcm,model.rate,model.clip,model.search);
         Digest pcm_digest,token_digest;
-        const auto hash_start=Clock::now();
-        const auto model_hash=sha256_file(c.model,c.verify_hash);
-        const auto hash_ms=milliseconds(hash_start);
+        const auto& model_hash=session.model_hash;
+        const auto hash_ms=resident ? 0. : session.hash_ms;
         const auto* replay_path=app_env("ANE_REPLAY_ROUTE");
         const auto package=mixed ? resolve_ane_package(c,model_hash.value,type,replay_path && *replay_path) : AnePackage{};
         // Overlap Core ML loading with Metal setup once the model digest is available.
-        ScheduleWindow coreml_load_window;
+        const bool reused_ane=mixed && package.ready() && session.ane!=nullptr;
+        ScheduleWindow coreml_load_window{};
         auto load_ane=[&] {
             coreml_load_window.first=Clock::now();
             auto ane=std::make_unique<AneEncoder>(package.directory,model_hash.value,c.ane_inflight);
@@ -91,21 +120,21 @@ void transcribe(const RunConfig& c) {
             return ane;
         };
         std::future<std::unique_ptr<AneEncoder>> loading;
-        if (adaptive && package.ready() && !replay_path)
+        if (adaptive && package.ready() && !replay_path && !reused_ane)
             loading=std::async(std::launch::async,load_ane);
-        const auto exe_hash_start=Clock::now();
-        const auto engine_hash=executable_sha256(c.verify_hash);
-        const auto exe_hash_ms=milliseconds(exe_hash_start);
-        Device device;
+        const auto& engine_hash=session.engine_hash;
+        const auto exe_hash_ms=resident ? 0. : session.exe_hash_ms;
         if (c.bench) sample_memory("before_pipelines");
         const auto shader_start=Clock::now();
         const bool compact=c.profile=="compact";
         const auto pace_mode=c.pace=="eco" ? SP_PACE_ECO : c.pace=="max" ? SP_PACE_MAX : SP_PACE_BALANCED;
-        AnePacing pacing(pace_mode,adaptive);
-        Pipelines pipes(device,c.shader_cache,&model,c.nano_arena,c.materialize_logits,!compact,&pacing);
+        AnePacing pacing(pace_mode,adaptive,reused_ane);
+        if (!session.metal) session.metal.emplace(c,model);
+        const auto& device=session.metal->device;
+        const auto pipes=session.metal->pipelines.for_request(pacing);
         if (c.bench) sample_memory("pipelines");
         const auto shader_ms=milliseconds(shader_start);
-        Weights weights(device,model.gguf);
+        const auto& weights=session.metal->weights;
         Counters counters(c.bench,c.bench_families);
         if (c.bench) counters.residency("model_open",weights.resident_bytes());
         if (bounded && (!compact || model.d!=768 || model.head!=96 || model.e!=1024 || model.kv!=512 || model.decoder.size()!=4))
@@ -126,7 +155,7 @@ void transcribe(const RunConfig& c) {
         Arena arena(device,capacity,bounded);
         Encoder encoder(device,pipes,model,weights,!compact);
         const size_t folded=model.folded.size()*sizeof(float);
-        std::vector<float>().swap(model.folded);
+        if (!resident) std::vector<float>().swap(model.folded);
         Mel mel(model);
         std::string ane_failure;
         bool coreml_loaded=false;
@@ -288,8 +317,8 @@ void transcribe(const RunConfig& c) {
                 }
                 std::unique_ptr<AneEncoder> ane;
                 try {
-                    ane=loading.valid() ? loading.get() : load_ane();
-                    coreml_load_footprint=ane->load_footprint_delta();
+                    ane=reused_ane ? std::move(session.ane) : loading.valid() ? loading.get() : load_ane();
+                    if (!reused_ane) coreml_load_footprint=ane->load_footprint_delta();
                     coreml_loaded=true;
                 } catch (const std::exception& e) {
                     coreml_load_window.second=Clock::now();
@@ -332,6 +361,7 @@ void transcribe(const RunConfig& c) {
                 } else {
                     run_request(0);
                 }
+                if (resident && !ane_fallbacks) session.ane=std::move(ane);
             });
             if (replay.empty()) pacing.start_meter();
             auto encode_pack=[&](const std::vector<EncoderQueue::Job>& selected) {
@@ -892,6 +922,7 @@ void transcribe(const RunConfig& c) {
             <<",\"engine_sha256\":"<<json_string(engine_hash.value)<<",\"host_compiler\":"<<json_string(__clang_version__)
             <<",\"digest_cache_hits\":{\"model\":"<<(model_hash.hit?"true":"false")
             <<",\"engine\":"<<(engine_hash.hit?"true":"false")<<"}"
+            <<",\"resident\":"<<(resident?"true":"false")
             <<",\"shader_revision\":"<<json_string(Pipelines::revision())
             <<",\"shader_archive_hits\":"<<pipes.hits()
             <<",\"backend\":"<<json_string(ane_jobs ? "Metal+CoreML" : "Metal")<<",\"ane\":"<<(ane_jobs?"true":"false")
@@ -979,6 +1010,7 @@ void transcribe(const RunConfig& c) {
             <<",\"coreml_jobs\":"<<ane_jobs<<",\"metal_jobs\":"<<metal_jobs<<",\"coreml_valid_rows\":"<<ane_valid_rows
             <<",\"metal_valid_rows\":"<<metal_valid_rows<<",\"coreml_padded_rows\":"<<ane_jobs*AneEncoder::row_bucket-ane_valid_rows
             <<",\"gpu_fallbacks\":"<<ane_fallbacks<<",\"coreml_failure\":"<<json_string(ane_failure)
+            <<",\"reused\":"<<(reused_ane?"true":"false")
             <<",\"load_ms\":"<<coreml_load_ms<<",\"load_gpu_overlap_ms\":"<<coreml_load_overlap_ms
             <<",\"warmup_first_predict_ms\":"<<ane_first_predict_ms<<",\"predict_ms\":"<<ane_predict_ms
             <<",\"service_span_ms\":"<<ane_service_ms<<",\"prediction_union_ms\":"<<ane_busy_ms
@@ -995,6 +1027,91 @@ void transcribe(const RunConfig& c) {
         out.publish(json.str());
         if (learned) profile_store->save(*learned);
         std::cerr<<index<<" chunks, "<<samples<<" samples, "<<milliseconds(start)/1000<<" s\n";
+    }
+}
+
+void worker_reply(NSDictionary* fields) {
+    NSData* bytes=[NSJSONSerialization dataWithJSONObject:fields options:0 error:nullptr];
+    if (!bytes) throw std::runtime_error("cannot serialize worker response");
+    std::cout.write(static_cast<const char*>(bytes.bytes),bytes.length)<<'\n'<<std::flush;
+}
+
+RunConfig worker_request(const RunConfig& defaults,NSDictionary* data) {
+    static NSSet* fields=[NSSet setWithArray:@[@"id",@"input",@"output_dir",@"language",@"enc_batch",@"dec_batch",@"ane"]];
+    for (NSString* key in data)
+        if (![fields containsObject:key]) throw std::runtime_error("unknown worker field");
+    auto string=[&](NSString* name) {
+        NSString* value=data[name];
+        if (![value isKindOfClass:NSString.class] || !value.length ||
+            std::strlen(value.UTF8String)!=[value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+            throw std::runtime_error(std::string("invalid worker field: ")+name.UTF8String);
+        return std::string(value.UTF8String);
+    };
+    auto batch=[&](NSString* name) {
+        NSNumber* value=data[name];
+        if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID() ||
+            value.doubleValue<1 || value.doubleValue>1024 || value.doubleValue!=value.unsignedIntValue)
+            throw std::runtime_error(std::string("invalid batch: ")+name.UTF8String);
+        return value.unsignedIntValue;
+    };
+    RunConfig c=defaults;
+    c.input=string(@"input");
+    c.output=string(@"output_dir");
+    if (data[@"language"]) c.language=string(@"language");
+    if (data[@"enc_batch"]) c.enc_batch=batch(@"enc_batch");
+    if (data[@"dec_batch"]) c.dec_batch=batch(@"dec_batch");
+    if (id enabled=data[@"ane"]) {
+        if (CFGetTypeID((__bridge CFTypeRef)enabled)!=CFBooleanGetTypeID())
+            throw std::runtime_error("ane must be a boolean");
+        if (![enabled boolValue]) c.ane=AneMode::off;
+        else if (c.ane==AneMode::off) throw std::runtime_error("start worker with an ANE mode first");
+    }
+    c.arguments.insert(c.arguments.end(),{"--input",c.input.string(),"--output-dir",c.output.string(),
+        "--language",c.language,"--enc-batch",std::to_string(c.enc_batch)});
+    if (c.dec_batch) c.arguments.insert(c.arguments.end(),{"--dec-batch",std::to_string(*c.dec_batch)});
+    if (c.ane==AneMode::off) c.arguments.push_back("--no-ane");
+    return c;
+}
+} // namespace
+
+void transcribe(const RunConfig& c) {
+    run_transcription(c,nullptr);
+}
+
+void transcription_worker(const RunConfig& defaults) {
+    @autoreleasepool {
+        const auto start=Clock::now();
+        Session session(defaults);
+        session.metal.emplace(defaults,session.model);
+        // A pinned package is already prepared. Load it before advertising
+        // readiness. Automatic export still waits for the first ANE job.
+        if (defaults.ane==AneMode::adaptive && !defaults.ane_model_dir.empty() && !app_env("ANE_REPLAY_ROUTE")) {
+            try {
+                session.ane=std::make_unique<AneEncoder>(defaults.ane_model_dir,session.model_hash.value,
+                                                         defaults.ane_inflight);
+            } catch (const std::exception& e) {
+                std::cerr<<"PaceTranscribe: Core ML preload failed, will retry on demand: "<<e.what()<<'\n';
+            }
+        }
+        worker_reply(@{@"status":@"ready",@"load_ms":@(milliseconds(start)),@"ane_loaded":@(session.ane!=nullptr)});
+        for (std::string line;std::getline(std::cin,line);) @autoreleasepool {
+            id identifier=NSNull.null;
+            try {
+                NSData* bytes=[NSData dataWithBytes:line.data() length:line.size()];
+                id data=[NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr];
+                if (![data isKindOfClass:NSDictionary.class]) throw std::runtime_error("expected a JSON object");
+                id value=data[@"id"];
+                if (value && value!=NSNull.null && ![value isKindOfClass:NSString.class] &&
+                    ![value isKindOfClass:NSNumber.class]) throw std::runtime_error("invalid request id");
+                identifier=value ?: NSNull.null;
+                const auto c=worker_request(defaults,data);
+                run_transcription(c,&session);
+                worker_reply(@{@"status":@"complete",@"id":identifier});
+            } catch (const std::exception& e) {
+                worker_reply(@{@"status":@"error",@"id":identifier,
+                    @"error":[NSString stringWithUTF8String:e.what()] ?: @"transcription failed"});
+            }
+        }
     }
 }
 }

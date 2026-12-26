@@ -63,6 +63,8 @@ JSONL
 - 可覆盖 `language`、`voice` 或 `instruct`、`seed`、`steps`、`pace` 和 `batch_size`。音色与朗读指令互斥。后续请求使用启动时的默认值。模型、精度、缓存目录和 `--no-fast-flow` 由启动参数决定。
 - `status=complete` 原样返回 `id`，附带 `output_dir`、`audio_s`、`generation_s` 和 `total_s`。每次请求的 `run.json` 中 `load_s` 为 0，`total_s` 从处理该请求开始计时。测首条延迟时还要计入进程启动至 `ready` 的时间。
 - `status=error` 返回 `id` 和 `error`，无法解析请求时 `id` 为 `null`。Worker 继续处理下一行。每条请求使用独立的随机种子、生成缓存和采样基线。
+- 可选 `"stream":true`。在终态前，Worker 按句子顺序发送若干条 `status=audio`，每条包含 `id`、`sample_rate` 和 Base64 编码的 `pcm`。分别解码各条消息，再按顺序拼接 44.1 kHz、单声道、16 位小端 PCM，可得到本次 `speech.wav` 的全部采样。只在收到 `complete` 后将音频视为完整结果。
+- 流式模式在首句生成过程中提前重建波形，保留最后 80 ms 供插值和逆变换使用。它沿用相同的分句、种子和扩散步数。由于前缀与整批的浮点计算形状不同，流式和非流式采样值可能有细小差异。流式耗时不参与普通批量调度的学习。
 
 ## 权重与调度
 
@@ -114,7 +116,7 @@ build/pacetranscribe transcribe --model models/cohere-transcribe-2-q8_0.gguf \
 
 ## 后端选择
 
-默认 10 步推理把整段 Euler 积分编译成一张 MLX 图。按活跃行数缓存时间嵌入，每个声学片段只投影一次条件和历史。DiT 和 Aggregator 将前面各层的 Q、K、V 权重按输出行拼接，当注意力头为 64 维 BF16、序列长度为 2 或 3 时，用一个 SIMD 组完成每个查询的交错旋转位置编码、分数归约和 Softmax。其余形状使用 `mx.fast.rope` 和 MLX 注意力。末层只计算所需位置的查询和前馈网络，保留全部键、值和原始位置。Aggregator 单独编译，原采样器负责噪声和随机序列。非默认步数使用原投影和逐步编译的 DiT。`--no-fast-flow` 关闭扩散与 Aggregator 编译。首次遇到新的活跃行数会编译对应图，短文本的首次收益可能较小。
+默认 10 步推理把整段 Euler 积分编译成一张 MLX 图。按活跃行数缓存时间嵌入，每个声学片段只投影一次条件和历史。DiT 和 Aggregator 将前面各层的 Q、K、V 权重按输出行拼接，当注意力头为 64 维 BF16、序列长度为 2 或 3 时，用一个 SIMD 组完成每个查询的交错旋转位置编码、分数归约和 Softmax。其余形状使用 `mx.fast.rope` 和 MLX 注意力。末层只计算所需位置的查询和前馈网络，保留全部键、值和原始位置。Aggregator 单独编译，原采样器负责噪声和随机序列。非默认步数使用原投影和逐步编译的 DiT。`--no-fast-flow` 关闭扩散与 Aggregator 编译。使用 `worker --pace max` 并固定 `--batch-size` 时，Worker 在就绪前用零张量预编译该批宽的 10 步图，保留请求的随机种子。首次遇到其他活跃行数时按需编译。
 
 AudioVAE 分别上采样各段，再按长度补齐。填充不超过总位置数的 25% 时，24 层主干合并处理，掩码保留因果关系与滑动窗口。超出时逐段处理。波形重建前裁去补齐的频谱帧。GPU 合并频谱帧执行 `mx.fft.irfft`，再由 Metal 对各段独立做重叠相加。每个样本使用实际参与叠加的窗函数平方和归一化，保留首尾边界。CPU 使用 MLX Audio 原始解码路径。`--no-fast-flow` 不切换波形重建后端。
 

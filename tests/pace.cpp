@@ -109,9 +109,51 @@ static void modes() {
     CHECK(metal.duty(Stage::encode)==.5 && !metal.adaptive());
 }
 
+static void resident_max_feedback() {
+    using namespace std::chrono;
+    sp_pace_sample sample{.1,8,40,2,24,14,.6,0,0,0,0};
+    for (bool reused:{false,true}) {
+        AnePacing pace(SP_PACE_MAX,true,reused);
+        pace.active(true);
+        pace.observe_sample(sample);
+        auto end=steady_clock::now();
+        auto deliver=[&](int ms) {
+            const auto start=end;
+            end+=milliseconds(ms);
+            pace.observe(start,end,1);
+        };
+        CHECK(pace.duty(Stage::encode)<1);
+        for (int i=0;i<6;++i) deliver(170);
+        CHECK((pace.duty(Stage::encode)==1)==reused);
+        CHECK(pace.can_expand());
+        if (!reused) continue;
+        sample.pressure=SP_PACE_GPU_DCS;
+        pace.observe_sample(sample);
+        CHECK(pace.duty(Stage::decode)<=.65 && !pace.can_expand());
+        sample.pressure=0;
+        pace.observe_sample(sample);
+        for (int i=0;i<25;++i) {
+            deliver(230);
+            CHECK(pace.duty(Stage::decode)<=.8 && !pace.can_expand());
+        }
+        for (int i=0;i<10;++i) deliver(170);
+        CHECK(pace.duty(Stage::decode)==1 && pace.can_expand());
+        auto crowded=sample;
+        crowded.cpu_dcs_gbps=90;
+        pace.observe_sample(crowded);
+        CHECK(!pace.can_expand() && pace.duty(Stage::encode)<1);
+        for (int i=0;i<6;++i) pace.observe_sample(sample);
+        CHECK(pace.can_expand());
+        sample.thermal_state=1;
+        pace.observe_sample(sample);
+        CHECK(pace.duty(Stage::decode)<1);
+    }
+}
+
 int main() {
     attribution();
     existing_load();
     slicing();
     modes();
+    resident_max_feedback();
 }

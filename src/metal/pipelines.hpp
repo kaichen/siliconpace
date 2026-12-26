@@ -19,6 +19,12 @@ public:
     bool full_production() const {return full_production_;}
     bool default_q8_decode() const {return default_q8_decode_;}
     FullDecodeRoute full_decode() const {return full_decode_;}
+    // Share compiled Metal objects, never a previous request's controller.
+    Pipelines for_request(AnePacing& pacing) const {
+        Pipelines copy=*this;
+        copy.pacing_=&pacing;
+        return copy;
+    }
     AnePacing* pacing() const {return pacing_;}
     bool adaptive() const {return pacing_ && pacing_->adaptive();}
 private:

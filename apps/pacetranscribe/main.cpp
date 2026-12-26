@@ -10,6 +10,7 @@ namespace {
 void usage(std::ostream& out) {
     out<<"PaceTranscribe · SiliconPace\n"
        <<"pacetranscribe transcribe --model FILE --input FILE --output-dir DIR [options]\n"
+       <<"pacetranscribe worker --model FILE [options]  (one JSON request per line)\n"
        <<"  -l, --language CODE|auto  --transcript-mode MODE  --source-url URL\n"
        <<"  --profile compact|throughput  --enc-batch N  --dec-batch N  --k-step 1..16\n"
        <<"  --pace eco|balanced|max  GPU/CPU budget (default balanced, always honors thermal pressure)\n"
@@ -17,7 +18,7 @@ void usage(std::ostream& out) {
        <<"  --max-new-tokens N  --align none  --ane|--no-ane|--ane-encoder-only  --ane-model-dir DIR  --ane-inflight 1|2\n"
        <<"  --ane-adaptive  Full Q8_0/Q4_0/Q3_K throughput, online ANE/Metal scheduling (10 encoder, 64 decoder, 2 ANE requests)\n"
        <<"  Missing Full encoders build in the background with uv and Xcode. --ane-encoder-only waits.\n"
-       <<"  --segments|--no-segments\n"
+       <<"  --segments|--no-segments  --pcm-only (16 kHz mono PCM16 WAV, never spawn FFmpeg)\n"
        <<"  --shader-cache DIR  --verify-hash  --bench  --bench-families  --materialize-logits\n";
 }
 uint32_t number(std::string_view text,std::string_view name,uint32_t min,uint32_t max) {
@@ -40,7 +41,8 @@ int main(int argc,char** argv) {
             usage(std::cout);
             return 0;
         }
-        if (argc<2 || std::string_view(argv[1])!="transcribe") {
+        const bool worker=argc>=2 && std::string_view(argv[1])=="worker";
+        if (argc<2 || (!worker && std::string_view(argv[1])!="transcribe")) {
             usage(std::cerr);
             return 2;
         }
@@ -84,6 +86,7 @@ int main(int argc,char** argv) {
                 if (c.ane_model_dir.empty()) throw std::runtime_error("empty --ane-model-dir");
             }
             else if (arg=="--ane-inflight") {c.ane_inflight=number(value(),arg,1,2);explicit_requests=true;}
+            else if (arg=="--pcm-only") c.pcm_only=true;
             else if (arg=="--segments") c.segments=true;
             else if (arg=="--no-segments") c.segments=false;
             else if (arg=="--verify-hash") c.verify_hash=true;
@@ -93,7 +96,9 @@ int main(int argc,char** argv) {
             else if (arg=="--help" || arg=="-h") {usage(std::cout);return 0;}
             else throw std::runtime_error("unknown option "+std::string(arg));
         }
-        if (c.model.empty() || c.input.empty() || c.output.empty())
+        if (worker && (c.model.empty() || !c.input.empty() || !c.output.empty()))
+            throw std::runtime_error("worker requires --model and per-request input and output_dir");
+        if (!worker && (c.model.empty() || c.input.empty() || c.output.empty()))
             throw std::runtime_error("--model, --input and --output-dir are required");
         if (c.pace!="eco" && c.pace!="balanced" && c.pace!="max")
             throw std::runtime_error("--pace requires eco, balanced or max");
@@ -106,7 +111,8 @@ int main(int argc,char** argv) {
             if (!c.dec_batch) c.dec_batch=64;
             if (!explicit_requests) c.ane_inflight=2;
         }
-        flash::transcribe(c);
+        if (worker) flash::transcription_worker(c);
+        else flash::transcribe(c);
         return 0;
     } catch (const std::exception& e) {
         std::cerr<<"pacetranscribe: "<<e.what()<<'\n';

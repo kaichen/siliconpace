@@ -21,18 +21,18 @@ def _noise(keys, rows, dim, dtype):
 
 def generate_batch(
     runtime: MingRuntime, fragments: list[str], *, prompt: dict, seeds: list[int], steps: int,
-    overlap: bool = False,
+    overlap: bool = False, stream=None,
 ) -> list[np.ndarray]:
     if len(fragments) != len(seeds) or steps < 1:
         raise ValueError("Expected one seed per fragment and a positive step count")
 
-    def single(i):
+    def single(i, **options):
         return runtime.generate_fragment(
-            fragments[i], prompt=prompt, seed=seeds[i], steps=steps
+            fragments[i], prompt=prompt, seed=seeds[i], steps=steps, **options
         )
 
     if len(fragments) < 2:
-        return [single(0)] if fragments else []
+        return [single(0, stream=stream)] if fragments else []
 
     model = runtime.model
     embeds = [model._prepare_input_embed(text=text, **prompt)[1] for text in fragments]
@@ -83,6 +83,8 @@ def generate_batch(
             runtime.checkpoint(patch if overlap else None)
         if not keep:
             break
+        if stream:
+            stream.progress(step + 1, latents, complete)
         if len(keep) != len(rows):
             rows = [rows[i] for i in keep]
             indices = mx.array(keep)
@@ -94,6 +96,8 @@ def generate_batch(
 
     # Retry only unfinished rows. Padding the VAE inputs would change the
     # precision of the quantized projections on the original rows.
+    if stream and stream.sent and not complete[len(stream.finished)]:
+        raise RuntimeError("Cannot retry a sentence after streaming its prefix")
     finished = runtime.decode_batch([parts for parts, ok in zip(latents, complete) if ok])
     waves = iter(finished)
     return [next(waves) if ok else single(i) for i, ok in enumerate(complete)]

@@ -90,7 +90,9 @@ struct EncoderRates {
         auto grant=free ? std::min({want,limit,free+limit/2}) : 0;
         // Short probes can retire before the model is ready. Keep the
         // startup bound even when the decoder briefly goes idle.
-        if (!pace.decoded || pace.admitted<active+free)
+        // A shared-resource stall slows ANE, but moving more work to Metal
+        // would compound it. Keep the probe bound until deliveries recover.
+        if (!pace.decoded || pace.admitted<active+free || !pace.can_expand())
             grant=pace.encoded>=2*limit ? 0 : std::min(grant,2*limit-pace.encoded);
         if (active) {
             // Limit the queue behind the decoder, including new ANE arrivals.

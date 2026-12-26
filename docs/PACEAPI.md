@@ -43,8 +43,9 @@ python3 apps/paceapi/install.py --host "$LAN_IP" \
 ```
 
 - 服务默认使用 `--pace balanced --batch-size auto`。`--pace` 同时影响合成与转录。`--batch-size` 仅控制合成。专用 M4 上，可用 `max` 和 `4` 处理多句文本。短文本会按实际句数收缩批次。
-- 合成复用同一 Ming Q8 Worker 和已编译的扩散图。首次遇到新批宽时仍可能有编译开销。中途取消合成会终止当前 Worker，下一次合成自动重新加载。
-- 转录为每条录音启动独立的 Full Q8_0 CLI。单段录音直接走 Metal。已指定 ANE 包时，多段录音使用自适应调度。服务根据时长估计批次，原生调度器再依据运行中的设备速度分配片段。
+- 服务启动时加载两个常驻 Worker。合成复用 Ming Q8 和已编译的扩散图。`max` 配合固定批宽时，Worker 在就绪前编译该批宽的默认扩散图。首次遇到其他批宽时仍会编译。转录复用 Full Q8_0 映射、分词器和 Metal 管线。35 秒内的录音走 Metal。配置 `--ane-model-dir` 后，Worker 在就绪前加载 Core ML 编码器。若加载失败，将在收到长录音时重试。原生调度器根据设备实测速率分配片段。
+- ANE 混合转录默认最多 32 个解码槽。仅在 `max`、预计至少 48 段且开始推理时可用内存至少 2 GiB 的情况下提高到 48 槽。`X-SiliconPace-Decoder-Slots` 返回这次请求的解码槽上限。
+- `GET /health` 返回 `busy`、`speech_loaded` 和 `transcription_loaded`。推理中断或超时后，服务终止对应的 Worker。下一次同类请求自动重载，另一侧保留已加载的模型。更换模型或 Core ML 包后需重启服务。
 - 同时最多接纳 4 个音频请求。推理串行执行，传输和音频转换可并行。超出上限返回 `429` 和 `Retry-After`。请求使用独立的临时目录，正常完成或取消后清理上传、音频和文本。
 
 ## 客户端接入
@@ -66,6 +67,19 @@ auth_header | curl -fsS -H @- "$BASE/audio/speech" \
 auth_header | curl -fsS -H @- "$BASE/audio/transcriptions" \
   -F model=pacetranscribe -F file=@speech.wav -F language=zh -F response_format=verbose_json
 ```
+
+### 边合成边播放
+
+以下示例使用上面的 `auth_header` 和 `BASE`。安装了 `ffplay` 的客户端可以直接播放 24 kHz 单声道 PCM。
+
+```sh
+auth_header | curl -fsS -N -H @- "$BASE/audio/speech" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"pacespeech","input":"雨停了。我们一起去公园走走吧。","stream":true,"response_format":"pcm"}' \
+  | ffplay -nodisp -autoexit -loglevel error -f s16le -ar 24000 -ch_layout mono -i pipe:0
+```
+
+客户端应逐块读取响应。HTTP 分块边界与句子、编码帧和采样点均无固定对应关系。MP3 和 Ogg/Opus 各使用一个连续编码器，整条响应交给同一个解码器。服务在首句完成前即可发送语音前缀。`Server-Timing` 中的 `first_audio` 从开始推理记到服务写出首批编码数据，排队、网络传输、前导静音和播放器缓冲另计。
 
 ### OpenClaw 同机接入
 
@@ -145,6 +159,7 @@ openclaw gateway call tts.convert --params '{"text":"你好，今天下午三点
 | `instructions` | 自由朗读指令。与指定的 Ming 音色互斥。 |
 | `language` | 默认 `auto`。支持 `zh en ja ko de es fr`。 |
 | `response_format` | 默认 `mp3`。支持 `wav`、`opus`、`pcm`、`flac`、`aac`。WAV 为 44.1 kHz 单声道。裸 PCM 为 24 kHz、单声道、有符号 16 位小端。 |
+| `stream` | 布尔值，默认 `false`。设为 `true` 时可选 `pcm`、`mp3`（默认）或 `opus`（Ogg 容器），以 HTTP 分块传输。此时无 `Content-Length` 和整段时长响应头。 |
 | `speed`、`seed` | 语速为 0.25 到 4，默认 1。随机种子为无符号 32 位整数，默认 42。 |
 
 ### `POST /v1/audio/transcriptions`
@@ -153,6 +168,7 @@ openclaw gateway call tts.convert --params '{"text":"你好，今天下午三点
 
 - 文件上限为 256 MiB，解码后最长 2 小时。支持常用 WAV、MP3、M4A、FLAC、Ogg/Opus 等。可选 `language`，默认 `auto`。模型使用贪心解码，不支持非空 `prompt` 或非零 `temperature`。
 - 默认 `response_format=json` 返回 `{"text":"…"}`。`text` 返回纯文本。`verbose_json` 增加 `task`、`language`、`duration` 和 `segments`。时间以秒计，表示模型切段边界。`language` 回显请求语言，`auto` 不代表已识别的语言代码。
-- `Server-Timing` 中的 `queue` 和 `infer` 分别给出排队与推理毫秒数。`startup`、`ane`、`wait` 是可能重叠的子阶段。`X-SiliconPace-ANE-Chunks` 表示实际交给 Core ML 的片段数。
+- 16 kHz 单声道 PCM16 WAV 通过格式、数据长度和时长检查后可以直读。其他输入经 FFmpeg 通过只允许 `fd:` 的描述符解码。服务端始终以 `--pcm-only` 启动转录 Worker，无法识别的输入直接报错。
+- `Server-Timing` 中的 `upload`、`decode_audio`、`queue` 和 `infer` 分别给出服务收到请求后读取上传、音频预处理、排队与推理的毫秒数。`startup`、`ane_load`、`ane`、`wait` 分别表示请求初始化、Core ML 加载、ANE 服务跨度和退让等待，可能相互重叠。`X-SiliconPace-ANE-Chunks` 表示实际交给 Core ML 的片段数。`X-SiliconPace-ANE-Reused: 1` 表示复用了常驻编码器。
 
-错误体使用 `{"error":{"message":"…","type":"…","code":400}}`。不支持实时音频流、实时字幕或词级时间戳。
+错误体使用 `{"error":{"message":"…","type":"…","code":400}}`。流式合成开始后如果发生错误，服务中断响应，客户端应丢弃未完成的文件。转录接收完整音频文件，暂不支持实时字幕或词级时间戳。

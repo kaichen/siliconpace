@@ -96,3 +96,14 @@ def install_fast_flow(model, *, fast_projections=True) -> bool:
 
     cfm.sample = sample
     return True
+
+
+def prime_fast_flow(model, width):
+    """Compile the fixed-width worker graph without using the request RNG."""
+    dtype = model.stop_head.bias.dtype
+    latent = mx.zeros((width, 1, model.latent_dim), dtype)
+    hidden = mx.zeros((width, 1, model.llm_args.hidden_size), dtype)
+    patch, _ = model.flowloss.cfm.sample(
+        latent, hidden, latent, temperature=0.0, cfg_scale=2.0, sde_noise=mx.zeros((_STEPS, 1), dtype)
+    )
+    mx.eval(model.linear_proj_audio(patch))

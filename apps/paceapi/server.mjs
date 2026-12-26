@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -10,7 +11,7 @@ import { pipeline } from 'node:stream/promises';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-import { ApiError, decode, encode, Engines, formats } from './engines.mjs';
+import { ApiError, decode, encode, Engines, formats, streamAudio } from './engines.mjs';
 import { parseSpeech, parseTranscription } from './requests.mjs';
 
 const speech = '/v1/audio/speech';
@@ -69,8 +70,9 @@ export function createApi(engines, key, { slots = 4, timeout = 300_000 } = {}) {
     busy = true;
     try {
       signal.throwIfAborted();
-      const result = await job();
       const wait = (start - queued).toFixed(1);
+      const result = await job(start, wait);
+      if (res.headersSent) return result;
       const elapsed = (performance.now() - start).toFixed(1);
       res.setHeader('Server-Timing', `queue;dur=${wait}, infer;dur=${elapsed}`);
       return result;
@@ -85,7 +87,8 @@ export function createApi(engines, key, { slots = 4, timeout = 300_000 } = {}) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (req.method === 'GET' && path === '/health') {
-      return json(res, 200, { status: 'ok', busy, speech_loaded: engines.loaded });
+      return json(res, 200, { status: 'ok', busy, speech_loaded: engines.loaded,
+        transcription_loaded: engines.transcriptionLoaded });
     }
     if (req.method === 'GET' && path === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -112,7 +115,24 @@ export function createApi(engines, key, { slots = 4, timeout = 300_000 } = {}) {
       dir = await mkdtemp(join(tmpdir(), 'paceapi-'));
       signal.throwIfAborted();
       if (path === speech) {
-        const { payload, format, speed } = await parseSpeech(req);
+        const { payload, format, speed, stream } = await parseSpeech(req);
+        if (stream) {
+          await infer(res, signal, (start, wait) => streamAudio(
+            (active, audio) => engines.speech(payload, dir, active, audio), format, speed, signal,
+            async chunk => {
+              if (!res.headersSent) {
+                const first = (performance.now() - start).toFixed(1);
+                res.writeHead(200, {
+                  'Content-Type': formats[format][0], 'X-SiliconPace-Model': 'pacespeech',
+                  'Server-Timing': `queue;dur=${wait}, first_audio;dur=${first}`,
+                });
+              }
+              if (!res.write(chunk)) await once(res, 'drain', { signal });
+            },
+          ));
+          res.end();
+          return;
+        }
         const { wav, seconds } = await infer(res, signal, () => engines.speech(payload, dir, signal));
         const file = await encode(wav, format, speed, dir, signal);
         res.writeHead(200, {
@@ -122,13 +142,19 @@ export function createApi(engines, key, { slots = 4, timeout = 300_000 } = {}) {
         });
         await pipeline(createReadStream(file), res);
       } else {
+        const receiving = performance.now();
         const { input, language, format } = await parseTranscription(req, dir);
+        const uploaded = performance.now();
         const source = await decode(input, dir, signal);
-        const { transcript: result, timing, aneChunks } =
+        const decoded = performance.now();
+        const { transcript: result, timing, aneChunks, aneReused, decoderSlots } =
           await infer(res, signal, () => engines.transcribe(source, language, dir, signal));
-        const details = Object.entries(timing).map(([stage, ms]) => stage + ';dur=' + ms.toFixed(1));
+        const stages = { upload: uploaded - receiving, decode_audio: decoded - uploaded, ...timing };
+        const details = Object.entries(stages).map(([stage, ms]) => stage + ';dur=' + ms.toFixed(1));
         res.setHeader('Server-Timing', [res.getHeader('Server-Timing'), ...details].join(', '));
         res.setHeader('X-SiliconPace-ANE-Chunks', aneChunks);
+        if (decoderSlots) res.setHeader('X-SiliconPace-Decoder-Slots', decoderSlots);
+        res.setHeader('X-SiliconPace-ANE-Reused', aneReused ? '1' : '0');
         res.setHeader('X-SiliconPace-Model', 'pacetranscribe');
         res.setHeader('X-Audio-Seconds', result.duration.toFixed(3));
         if (format === 'text') {

@@ -24,7 +24,7 @@ build/pacetranscribe --help
 
 ### 转录一份录音
 
-准备兼容的 GGUF 权重和音频，将示例路径替换为本地文件。程序直接读取 16 kHz 单声道、16 位 PCM WAV。其他格式需要 PATH 中提供 FFmpeg。每次转录使用新的输出目录。
+准备兼容的 GGUF 权重和音频，将示例路径替换为本地文件。程序直接读取 16 kHz 单声道、16 位 PCM WAV。其他格式需要 PATH 中提供 FFmpeg。加 `--pcm-only` 可拒绝需要 FFmpeg 转换的输入。每次转录使用新的输出目录。
 
 ```sh
 build/pacetranscribe transcribe \
@@ -54,6 +54,20 @@ build/pacetranscribe transcribe \
 
 PaceTranscribe 默认将编码器放在 `~/.cache/siliconpace/pacetranscribe/coreml/`。每个 Full 模型约占 1.85 GiB。查看 `run.json` 的 `coreml_encoder.package_status` 确认缓存状态，查看 `coreml_encoder.coreml_jobs` 确认实际交给 Core ML 的片段数。详见[缓存、调度和实测结果](docs/ANE_ADAPTIVE.md)。
 
+### 在同一进程转录多份录音
+
+```sh
+build/pacetranscribe worker --model models/cohere-transcribe-2-q8_0.gguf \
+  --profile throughput --transcript-mode verbatim --ane-adaptive <<'JSONL'
+{"id":1,"input":"data/short.wav","output_dir":"runs/short","language":"zh","ane":false,"enc_batch":1,"dec_batch":2}
+{"id":2,"input":"data/long.wav","output_dir":"runs/long","language":"zh","dec_batch":32}
+JSONL
+```
+
+Worker 读取本机可信的 JSONL。首行 `status=ready` 给出模型和 Metal 初始化耗时 `load_ms`。每行请求必须提供 `input` 和新目录 `output_dir`。可覆盖 `language`、`enc_batch`、`dec_batch`，也可用 `ane=false` 为这一条关闭 ANE。每条响应带回请求的 `id`，成功返回 `status=complete`，失败返回 `status=error` 和 `error`。关闭标准输入即可退出。
+
+同一进程复用 GGUF 映射、分词器、Metal 管线和权重。同时指定 `--ane-adaptive` 和 `--ane-model-dir` 时，Worker 在就绪前加载已有的 Core ML 包，`ane_loaded` 返回加载结果。自动导出模式在首个需要 ANE 的请求中检查缓存。查看 `run.json` 中的 `coreml_encoder.reused` 和 `load_ms` 可确认复用情况。每次转录都有独立的 KV 缓存、输出和配速统计。更新权重或编码器包后，重启 Worker。
+
 ## PaceSpeech
 
 [PaceSpeech](docs/PACESPEECH.md) 支持内置音色、自然语言朗读指令、文本文件和标准输入。准备 Apple Silicon Mac、Xcode 工具链、CMake 3.22+、Python 3 和 `uv`，在仓库根目录执行以下命令。
@@ -74,7 +88,7 @@ build/pacespeech synthesize --text '早上好，今天的阳光很好，我们�
 
 ## PaceAPI
 
-浏览器可以合成、试听、下载语音，也可以上传录音获取文本。服务提供 OpenAI 风格的 `/v1/audio/speech`、`/v1/audio/transcriptions` 和 `/v1/models`。PaceSpeech 常驻，PaceTranscribe 根据录音长度选择解码批次和编码设备。
+浏览器可以合成、试听、下载语音，也可以上传录音获取文本。服务提供 OpenAI 风格的 `/v1/audio/speech`、`/v1/audio/transcriptions` 和 `/v1/models`。两个引擎常驻。PaceTranscribe 根据录音长度选择解码批次和编码设备。合成默认返回完整文件，也可用 `stream: true` 接收连续的 PCM、MP3 或 Ogg/Opus 音频。
 
 准备好上面的 Full Q8_0 模型、PaceTranscribe 和 PaceSpeech，再安装 Node.js 22+ 与支持 `fd:` 的 FFmpeg。
 

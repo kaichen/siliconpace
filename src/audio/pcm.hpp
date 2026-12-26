@@ -7,7 +7,7 @@
 namespace flash {
 class PcmReader {
 public:
-    explicit PcmReader(const std::filesystem::path& input);
+    explicit PcmReader(const std::filesystem::path& input,bool pcm_only=false);
     ~PcmReader();
     size_t read(std::span<int16_t> output);
     bool uses_ffmpeg() const;

@@ -1,6 +1,7 @@
 """Exercise scheduling decisions and the public WAV transaction without a checkpoint."""
 
 from contextlib import redirect_stdout
+import base64
 import io
 import json
 from pathlib import Path
@@ -156,6 +157,38 @@ class SpeechCliTest(unittest.TestCase):
                 self.assertIsNone(report["instruct"])
                 self.assertEqual(report["voice"], "灵小柔")
                 self.assertEqual((report["steps"], report["pace"]["mode"]), (10, "eco"))
+
+    def test_stream_preserves_sentence_order_and_publishes_the_same_pcm_in_wav(self):
+        first = np.full(44100, .25, dtype=np.float32)
+        second = np.full(22050, -.5, dtype=np.float32)
+
+        def generate(runtime, fragments, *, stream, **options):
+            if stream:
+                # The right edge can change until the next latent arrives.
+                prefix = first[:14112].copy()
+                prefix[-3087:] = 1
+                runtime.decode = lambda _: prefix
+                stream.progress(4, [[1] * 4, [1] * 4], [False, False])
+                self.assertEqual(stream.sent, 10584)
+            return [first, second]
+
+        self.batch.side_effect = generate
+        request = dict(text="第一句。第二句。", output_dir=str(self.dest))
+        ready, invalid, *events = self.worker([
+            dict(request, stream="true"), dict(request, id=7, stream=True),
+            dict(request, id=8, output_dir=str(self.root / "next")),
+        ], "--no-fast-flow")
+        self.assertEqual((ready["status"], invalid["status"]), ("ready", "error"))
+        self.assertEqual([(r["id"], r["status"]) for r in events[-2:]],
+                         [(7, "complete"), (8, "complete")])
+        blocks = events[:-2]
+        self.assertTrue(all((r["id"], r["sample_rate"], r["status"]) == (7, 44100, "audio")
+                            for r in blocks))
+        raw = b"".join(base64.b64decode(r["pcm"], validate=True) for r in blocks)
+        with wave.open(str(self.dest / "speech.wav")) as f:
+            self.assertEqual(raw, f.readframes(f.getnframes()))
+        np.testing.assert_array_equal(np.frombuffer(raw, "<i2"),
+                                      np.rint(np.concatenate([first, second]) * 32767))
 
     def test_worker_recovers_from_bad_requests_and_failed_render(self):
         req = dict(text="hello", output_dir=str(self.dest), voice="US_Emma")

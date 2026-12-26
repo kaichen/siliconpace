@@ -77,7 +77,7 @@ struct PcmReader::Impl {
             throw std::runtime_error("FFmpeg decode failed");
     }
 };
-PcmReader::PcmReader(const std::filesystem::path& input) : impl_(std::make_unique<Impl>()) {
+PcmReader::PcmReader(const std::filesystem::path& input,bool pcm_only) : impl_(std::make_unique<Impl>()) {
     auto& p=*impl_;
     p.file.open(input,std::ios::binary);
     if (!p.file || !std::filesystem::is_regular_file(input))
@@ -89,6 +89,7 @@ PcmReader::PcmReader(const std::filesystem::path& input) : impl_(std::make_uniqu
         p.remaining=wav.bytes;
         return;
     }
+    if (pcm_only) throw std::runtime_error("expected 16 kHz mono PCM16 WAV");
     p.file.close();
     int pipe_fd[2];
     if (pipe(pipe_fd)!=0) throw std::runtime_error("FFmpeg pipe creation failed");

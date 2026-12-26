@@ -76,6 +76,7 @@ def render(args, text, model, info, directory, compiled, pace):
     from .batch import generate_batch
     from .runtime import MingRuntime, prepare_prompt, split_text
     from .scheduler import BatchPlanner
+    from .stream import AudioStream, pcm16
 
     runtime = MingRuntime(model)
     voice = args.voice if args.instruct is not None or args.voice is not None else choose_voice(text, args.language)
@@ -85,6 +86,7 @@ def render(args, text, model, info, directory, compiled, pace):
     adaptive = args.batch_size == "auto"
     planner = BatchPlanner(args.cache_dir, device=device, model=info, steps=args.steps,
                            compiled=compiled, pace=args.pace)
+    emit = getattr(args, "emit", None)
     timings = []
     clipped = samples = cursor = 0
     peak = 0.0
@@ -98,13 +100,16 @@ def render(args, text, model, info, directory, compiled, pace):
             width = planner.choose(pending, args.batch_size)
             seeds = [(args.seed + i) % 2**32 for i in range(cursor, cursor + width)]
             energy, measured = pace.power()
-            learn = adaptive and not pace.pressure
+            learn = adaptive and not emit and not pace.pressure
             pressured = pace.pressured
             tick = perf_counter()
+            stream = AudioStream(runtime, emit) if emit else None
             parts = generate_batch(
                 runtime, pending[:width], prompt=prompt, seeds=seeds, steps=args.steps,
-                overlap=args.pace == "max" and pace.budget == 1,
+                overlap=args.pace == "max" and pace.budget == 1, stream=stream,
             )
+            if stream:
+                parts = stream.finish(parts)
             elapsed = perf_counter() - tick
             pace.poll()
             joules, seconds = pace.power()
@@ -120,7 +125,7 @@ def render(args, text, model, info, directory, compiled, pace):
                 clipped += int((magnitude > 1).sum())
                 samples += part.size
                 lengths.append(part.size)
-                pcm = np.rint(np.clip(part, -1, 1) * 32767).astype("<i2")
+                pcm = pcm16(part)
                 if not pcm.any():
                     raise RuntimeError(f"Silent audio at fragment {index + 1}")
                 out.writeframesraw(pcm.tobytes())
@@ -133,7 +138,7 @@ def render(args, text, model, info, directory, compiled, pace):
         generation = perf_counter() - start
     joules, seconds = pace.power()
     duration = samples / runtime.sample_rate
-    if adaptive:
+    if adaptive and not emit:
         planner.save()
     return {
         "engine": "PaceSpeech", "backend": "MLX Metal", "device": device,
@@ -210,6 +215,10 @@ def execute(args):
         if args.command == "worker":
             import mlx.core as mx
             from .worker import serve
+
+            if compiled and args.steps == 10 and args.pace == "max" and args.batch_size != "auto":
+                from .fast_flow import prime_fast_flow
+                prime_fast_flow(model, int(args.batch_size))
 
             def process(request):
                 started = perf_counter()

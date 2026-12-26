@@ -82,7 +82,8 @@ test('auth, model discovery and parameter errors happen before inference', async
   const models = await (await fetch(base + '/v1/models', { headers })).json();
   assert.deepEqual(models.data.map(m => m.id), ['pacespeech', 'pacetranscribe']);
   for (const change of [{ model: '../../bad' }, { speed: -1 }, { instructions: 'soft' },
-    { input: ' ' }, { output_dir: '/tmp' }, { seed: true }, { response_format: 'constructor' }]) {
+    { input: ' ' }, { output_dir: '/tmp' }, { seed: true }, { stream: 'true' }, { stream: true },
+    { response_format: 'constructor' }]) {
     const res = await say(change);
     assert.equal(res.status, 400);
     assert.equal((await res.json()).error.type, 'invalid_request_error');
@@ -120,6 +121,114 @@ test('real WAV, MP3 and Opus flow through the HTTP upload and conversion path', 
   for (const { dir } of jobs.slice(0, -1)) await assert.rejects(stat(dir), { code: 'ENOENT' });
 });
 
+test('canonical 16 kHz WAV bypasses transcoding and validates the data extent', async t => {
+  const { hear } = await fixture(t, {
+    async transcribe({ wav, seconds }, language, dir) {
+      assert.equal(wav, join(dir, 'upload'));
+      assert.equal(seconds, 1);
+      return { transcript: { text: 'ok', duration: seconds }, timing: {}, aneChunks: 0 };
+    },
+  });
+  const raw = audio().subarray(0, 32044);
+  raw.writeUInt32LE(raw.length - 8, 4);
+  raw.writeUInt32LE(16000, 24);
+  raw.writeUInt32LE(32000, 28);
+  raw.writeUInt32LE(32000, 40);
+  const info = Buffer.from('LIST\x04\0\0\0INFO', 'latin1');
+  const tagged = Buffer.concat([raw.subarray(0, 36), info, raw.subarray(36)]);
+  tagged.writeUInt32LE(tagged.length - 8, 4);
+  for (const wav of [raw, tagged]) {
+    const result = await hear(wav, 'text');
+    assert.equal(await result.text(), 'ok');
+    assert.match(result.headers.get('server-timing'), /decode_audio/);
+  }
+  const empty = Buffer.from(raw.subarray(0, 44));
+  empty.writeUInt32LE(36, 4);
+  empty.writeUInt32LE(0, 40);
+  assert.equal((await hear(empty, 'json')).status, 400);
+  assert.equal((await hear(raw.subarray(0, 155), 'json')).status, 400);
+});
+
+test('PCM arrives before synthesis finishes, in order, through a single resampler', { timeout: 5000 }, async t => {
+  const release = Promise.withResolvers();
+  const { say, base } = await fixture(t, {
+    async speech(_, dir, signal, audio) {
+      const pcm = Buffer.alloc(44100 * 2);
+      for (let n = 0; n < 44100; ++n) pcm.writeInt16LE(n < 22050 ? 8000 : -8000, n * 2);
+      await audio(pcm.subarray(0, 44100));
+      await release.promise;
+      await audio(pcm.subarray(44100));
+    },
+  });
+  try {
+    const res = await say({ stream: true, response_format: 'pcm' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'audio/pcm');
+    assert.equal(res.headers.get('content-length'), null);
+    assert.match(res.headers.get('server-timing'), /first_audio/);
+    const reader = res.body.getReader();
+    const first = await reader.read();
+    assert.ok(first.value.length);
+    assert.equal((await (await fetch(base + '/health')).json()).busy, true);
+    release.resolve();
+    const blocks = [first.value];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      blocks.push(value);
+    }
+    const wave = Buffer.concat(blocks);
+    assert.equal(wave.length, 24000 * 2);
+    assert.ok(wave.readInt16LE(12000) > 7900);
+    assert.ok(wave.readInt16LE(36000) < -7900);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('streamed MP3 and Opus are decodable, and a pre-audio failure stays JSON', async t => {
+  const { say, hear } = await fixture(t, {
+    async speech(request, dir, signal, audio) {
+      if (request.text === 'fail') throw new Error('private text');
+      await audio(audioSamples.subarray(0, 28224));
+      await audio(audioSamples.subarray(28224));
+    },
+    async transcribe({ seconds }) {
+      assert.ok(Math.abs(seconds - 0.8) < 0.08);
+      return { transcript: { text: 'ok', duration: seconds }, timing: {}, aneChunks: 0 };
+    },
+  });
+  const audioSamples = Buffer.alloc(88200);
+  for (let i = 0; i < 44100; i++) audioSamples.writeInt16LE(5000 * Math.sin(i / 10), 2 * i);
+  for (const format of ['opus', 'mp3']) {
+    const res = await say({ stream: true, response_format: format, speed: 1.25 });
+    assert.equal(res.status, 200);
+    const data = Buffer.from(await res.arrayBuffer());
+    assert.equal(await (await hear(data, 'text')).text(), 'ok');
+  }
+  const res = await say({ stream: true, input: 'fail', response_format: 'pcm' });
+  assert.equal(res.status, 500);
+  assert.doesNotMatch((await res.json()).error.message, /private/);
+});
+
+test('disconnect during streaming aborts synthesis and releases the lane', { timeout: 5000 }, async t => {
+  const aborted = Promise.withResolvers();
+  const { say } = await fixture(t, {
+    async speech({ text }, dir, signal, audio) {
+      await audio(Buffer.alloc(44100));
+      if (text !== 'hold') return;
+      await once(signal, 'abort');
+      aborted.resolve();
+      signal.throwIfAborted();
+    },
+  });
+  const request = { stream: true, response_format: 'pcm' };
+  const res = await say({ ...request, input: 'hold' });
+  await res.body.cancel();
+  await aborted.promise;
+  assert.equal((await (await say(request)).arrayBuffer()).byteLength, 24000);
+});
+
 test('a full inference lane refuses overload while health stays responsive', async t => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
@@ -150,9 +259,13 @@ test('startup keeps one private key and rejects a readable key file', async t =>
 });
 
 test('short clips bound the arena, long audio can use a prepared ANE model', () => {
-  assert.deepEqual(schedule(10, '/pkg'), ['--no-ane', '--enc-batch', '1', '--dec-batch', '2']);
-  assert.equal(schedule(4500, undefined)[0], '--no-ane');
-  assert.equal(schedule(4500, '/pkg')[0], '--ane-adaptive');
+  assert.deepEqual(schedule(10, '/pkg'), { ane: false, enc_batch: 1, dec_batch: 2 });
+  assert.deepEqual(schedule(120, '/pkg'), { ane: true, enc_batch: 3, dec_batch: 4 });
+  assert.deepEqual(schedule(4500, undefined), { ane: false, enc_batch: 8, dec_batch: 24 });
+  assert.deepEqual(schedule(4500, '/pkg'), { ane: true, enc_batch: 4, dec_batch: 32 });
+  assert.equal(schedule(4500, '/pkg', 'max', 1024 ** 3).dec_batch, 32);
+  assert.equal(schedule(4500, '/pkg', 'max', 3 * 1024 ** 3).dec_batch, 48);
+  assert.equal(schedule(120, '/pkg', 'max', 3 * 1024 ** 3).dec_batch, 4);
 });
 
 test('timed-out inference releases the lane for the next client', async t => {

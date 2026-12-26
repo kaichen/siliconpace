@@ -1,6 +1,7 @@
 """Serve one offline synthesis request per JSON line, in input order."""
 
 from argparse import Namespace
+import base64
 import json
 from pathlib import Path
 import sys
@@ -50,7 +51,17 @@ def serve(defaults, ready, synthesize):
             if type(data.get("id")) not in (str, int, type(None)):
                 raise ValueError("id must be a string or integer")
             identifier = data.pop("id", None)
+            stream = data.pop("stream", False)
+            if type(stream) is not bool:
+                raise ValueError("stream must be a boolean")
             args = request(defaults, data)
+            if stream:
+                def emit(pcm, rate):
+                    for offset in range(0, len(pcm), 24576):
+                        block = base64.b64encode(pcm[offset:offset + 24576]).decode("ascii")
+                        reply(status="audio", id=identifier, sample_rate=rate, pcm=block)
+
+                args.emit = emit
             report = synthesize(args)
         except Exception as exc:
             # A bad line or failed synthesis must not discard later requests.

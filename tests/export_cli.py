@@ -38,9 +38,34 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
         assert "decode_qkv_q8_0" in kernels
         assert all(re.fullmatch(r"[a-z0-9_]+", name) for name in kernels)
         assert manifest["digest_cache_hits"] == dict.fromkeys(("model", "engine"), dest.name == "off")
+    original_batch = manifest["requested_enc_batch"]
     transcript = (dirs[0] / "transcript.txt").read_bytes()
     assert transcript == (dirs[1] / "transcript.txt").read_bytes()
     assert not (dirs[1] / "segments.jsonl").exists()
+    # Exercise the real JSONL boundary with good jobs on both sides of
+    # invalid options and an output collision. The process must keep its model.
+    first, last = Path(path) / "first", Path(path) / "last"
+    request = dict(input=str(clip), language="zh", output_dir=str(first))
+    lines = [
+        json.dumps(dict(request, id=1, enc_batch=1, dec_batch=2, ane=False)),
+        "{", json.dumps(dict(request, id=2, dec_batch=True)),
+        json.dumps(dict(request, id=3)),
+        json.dumps(dict(request, id="last", output_dir=str(last))),
+    ]
+    worker = subprocess.run([str(binary), "worker", "--model", str(model), "--bench"],
+                            input="\n".join(lines)+"\n", stdout=subprocess.PIPE,
+                            text=True, check=True, timeout=90)
+    ready, *results = map(json.loads, worker.stdout.splitlines())
+    assert ready["status"] == "ready" and ready["load_ms"] > 0 and not ready["ane_loaded"]
+    assert [row["id"] for row in results] == [1, None, 2, 3, "last"]
+    assert [row["status"] for row in results] == ["complete", "error", "error", "error", "complete"]
+    assert "invalid batch" in results[2]["error"]
+    for dest in (first, last):
+        assert (dest / "transcript.txt").read_bytes() == transcript
+        manifest = json.loads((dest / "run.json").read_text())
+        assert manifest["resident"] and manifest["timing_ms"]["model_sha256"] == 0
+    assert manifest["requested_enc_batch"] == original_batch
+
     spans = dirs[0] / "segments.jsonl"
     assert "".join(json.loads(line)["text"] for line in spans.read_text().splitlines()).encode()+b"\n" == transcript
     subprocess.run([sys.executable, str(root / "scripts/eval_wer_cer.py"), "--segments",
@@ -48,6 +73,10 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
     if shutil.which("ffmpeg"):
         flac = Path(path) / "input.flac"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip), str(flac)], check=True)
+        denied = subprocess.run([str(binary), "transcribe", "--model", str(model), "--pcm-only",
+                                 "--input", str(flac), "--output-dir", str(Path(path) / "denied")],
+                                text=True, capture_output=True)
+        assert denied.returncode != 0 and "PCM16 WAV" in denied.stderr
         converted = Path(path) / "converted"
         subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(flac),
                         "-l", "zh", "--output-dir", str(converted)], check=True)

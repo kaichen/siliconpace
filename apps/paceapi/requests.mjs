@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { ApiError, formats } from './engines.mjs';
 
-const speechFields = new Set(['model', 'input', 'voice', 'instructions', 'language', 'speed', 'seed', 'response_format']);
+const speechFields = new Set(['model', 'input', 'voice', 'instructions', 'language', 'speed', 'seed', 'response_format', 'stream']);
 const asrFields = new Set(['model', 'language', 'response_format', 'prompt', 'temperature']);
 const maxUpload = 256 * 1024 ** 2;
 const maxJSON = 64 * 1024;
@@ -38,12 +38,14 @@ export async function parseSpeech(req) {
   }
   check(data && typeof data === 'object' && !Array.isArray(data), 'Expected a JSON object.');
   check(Object.keys(data).every(k => speechFields.has(k)), 'Unsupported speech parameter.');
-  const { model, input, language = 'auto', seed = 42, speed = 1, response_format: format = 'mp3' } = data;
+  const { model, input, language = 'auto', seed = 42, speed = 1, response_format: format = 'mp3', stream = false } = data;
   check(['pacespeech', 'ming-3.0-tts-0.5b', 'tts-1'].includes(model), 'Use model pacespeech.');
   check(['auto', 'zh', 'en', 'de', 'es', 'fr', 'ko', 'ja'].includes(language), 'Unsupported language.');
   check(Number.isInteger(seed) && seed >= 0 && seed < 2 ** 32, 'Invalid seed.');
   check(typeof speed === 'number' && speed >= 0.25 && speed <= 4, 'Speed must be 0.25 to 4.');
   check(typeof format === 'string' && Object.hasOwn(formats, format), 'Unsupported audio format.');
+  check(typeof stream === 'boolean', 'stream must be a boolean.');
+  check(!stream || ['pcm', 'mp3', 'opus'].includes(format), 'Streaming requires pcm, mp3 or opus.');
   const payload = { text: bounded(input, 4096, 'input'), language, seed };
   if (data.voice != null && !['auto', 'alloy'].includes(data.voice)) {
     payload.voice = bounded(data.voice, 80, 'voice');
@@ -52,7 +54,7 @@ export async function parseSpeech(req) {
     check(!payload.voice, 'Choose a Ming voice or instructions.');
     payload.instruct = bounded(data.instructions, 512, 'instructions');
   }
-  return { payload, format, speed };
+  return { payload, format, speed, stream };
 }
 
 export async function parseTranscription(req, dir) {
