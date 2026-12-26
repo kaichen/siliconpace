@@ -20,7 +20,8 @@ def _noise(keys, rows, dim, dtype):
 
 
 def generate_batch(
-    runtime: MingRuntime, fragments: list[str], *, prompt: dict, seeds: list[int], steps: int
+    runtime: MingRuntime, fragments: list[str], *, prompt: dict, seeds: list[int], steps: int,
+    overlap: bool = False,
 ) -> list[np.ndarray]:
     if len(fragments) != len(seeds) or steps < 1:
         raise ValueError("Expected one seed per fragment and a positive step count")
@@ -53,21 +54,33 @@ def generate_batch(
     complete = [False] * len(rows)
 
     for step in range(max(budgets)):
-        done = mx.softmax(model.stop_head(hidden), axis=-1)[:, 0, 1] > 0.5
+        # At max pace the CPU can read the stop decision while diffusion runs.
+        # Joint submission used less GPU energy in the four-row benchmark.
+        done = None
+        if step >= 4:
+            done = mx.softmax(model.stop_head(hidden), axis=-1)[:, 0, 1] > 0.5
+            if overlap:
+                mx.async_eval(done)
         noise = _noise(keys, rows, model.latent_dim, hidden.dtype)
         patch, _ = model.flowloss.cfm.sample(
             noise=noise, c=hidden, latent_history=history, cfg_scale=2.0,
             temperature=0.0, steps=steps, sde_noise=mx.zeros((steps, 1), hidden.dtype),
         )
-        mx.async_eval(done, patch)
+        if overlap:
+            mx.async_eval(patch)
+        elif done is None:
+            mx.eval(patch)
+        else:
+            mx.eval(done, patch)
+        stops = done.tolist() if done is not None else [False] * len(rows)
         keep = []
-        for i, (row, stopped) in enumerate(zip(rows, done.tolist())):
+        for i, (row, stopped) in enumerate(zip(rows, stops)):
             latents[row].append(patch[i : i + 1])
-            complete[row] = stopped and step > 3
+            complete[row] = stopped
             if not complete[row] and step + 1 < budgets[row]:
                 keep.append(i)
         if runtime.checkpoint:
-            runtime.checkpoint()
+            runtime.checkpoint(patch if overlap else None)
         if not keep:
             break
         if len(keep) != len(rows):
@@ -79,7 +92,8 @@ def generate_batch(
         history = patch
         hidden = model._forward_llm_hidden(model.linear_proj_audio(patch), cache)
 
-    return [
-        runtime.decode(parts) if complete[i] else single(i)
-        for i, parts in enumerate(latents)
-    ]
+    # Retry only unfinished rows. Padding the VAE inputs would change the
+    # precision of the quantized projections on the original rows.
+    finished = runtime.decode_batch([parts for parts, ok in zip(latents, complete) if ok])
+    waves = iter(finished)
+    return [next(waves) if ok else single(i) for i, ok in enumerate(complete)]

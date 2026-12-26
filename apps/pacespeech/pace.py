@@ -79,16 +79,20 @@ class Pace:
                 self.totals[name] += value * s.interval_s
                 self.durations[name] += s.interval_s
 
-    def checkpoint(self):
-        # Existing patch synchronization point. No extra MLX transfer or RNG call.
+    def checkpoint(self, pending=None):
         now = perf_counter()
         work = now - self.last
         if work < .04:
             return
         self.poll()
         if self.budget < 1:
+            # A queued diffusion patch could consume the entire yield interval.
+            # Wait only when the policy actually asks us to give up GPU time.
+            if pending is not None:
+                import mlx.core as mx
+                mx.eval(pending)
             now = perf_counter()
-            sleep(min(work, .1) * (1 / self.budget - 1))
+            sleep(min(now - self.last, .1) * (1 / self.budget - 1))
             self.wait_s += perf_counter() - now
         self.last = perf_counter()
 

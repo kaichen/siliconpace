@@ -101,7 +101,10 @@ def render(args, text, model, info, directory):
             learn = adaptive and not pace.pressure
             pressured = pace.pressured
             tick = perf_counter()
-            parts = generate_batch(runtime, pending[:width], prompt=prompt, seeds=seeds, steps=args.steps)
+            parts = generate_batch(
+                runtime, pending[:width], prompt=prompt, seeds=seeds, steps=args.steps,
+                overlap=args.pace == "max" and pace.budget == 1,
+            )
             elapsed = perf_counter() - tick
             pace.poll()
             joules, seconds = pace.power()

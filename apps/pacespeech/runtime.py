@@ -15,6 +15,7 @@ from mlx_audio.tts.models.bailingmm.bailingmm import (
 )
 
 from . import LANGUAGES
+from .fast_audio import decode_batch as decode_audio
 
 _CHINESE_VOICE = re.compile(r"[\u4e00-\u9fff]+(?:_[\u4e00-\u9fff]+)*(?: \([\u4e00-\u9fff]+\))?")
 _ENGLISH_VOICES = ("US_Emma", "UK_George", "UK_Charlotte")
@@ -80,12 +81,14 @@ class MingRuntime:
         self.checkpoint = None
 
     def decode(self, latents: list[mx.array]) -> np.ndarray:
-        wave, _, _ = self.model.audio.decode(
-            mx.concatenate(latents, axis=1), use_cache=False, last_chunk=True
-        )
+        return self.decode_batch([latents])[0]
+
+    def decode_batch(self, rows: list[list[mx.array]]) -> list[np.ndarray]:
+        return [self._trim(wave) for wave in decode_audio(self.model, rows)]
+
+    def _trim(self, samples: np.ndarray) -> np.ndarray:
         # Trim on the host after a single transfer. Count the partial final
         # frame as well, so the last syllable survives a non-aligned VAE output.
-        samples = np.asarray(wave[0].astype(mx.float32))
         frame = self.sample_rate // 10
         starts = np.arange(0, samples.size, frame)
         sums = np.add.reduceat(np.abs(samples), starts)

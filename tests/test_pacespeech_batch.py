@@ -8,6 +8,7 @@ import mlx.core as mx
 import numpy as np
 
 from apps.pacespeech.batch import _noise, generate_batch
+from apps.pacespeech.pace import Pace
 
 
 class TinyModel:
@@ -45,7 +46,9 @@ class TestMingBatch(unittest.TestCase):
         self.runtime = SimpleNamespace(
             checkpoint=Mock(),
             model=TinyModel(), generate_fragment=Mock(return_value=np.array([-1])),
-            decode=lambda parts: np.asarray(mx.concatenate(parts, axis=1)).ravel(),
+            decode_batch=Mock(side_effect=lambda rows: [
+                np.asarray(mx.concatenate(parts, axis=1)).ravel() for parts in rows
+            ]),
         )
 
     def test_merge_stop_and_compress_without_reordering(self):
@@ -57,6 +60,7 @@ class TestMingBatch(unittest.TestCase):
         self.assertEqual(self.runtime.model.sizes[-3:], [2, 2, 1])
         self.assertEqual(self.runtime.checkpoint.call_count, len(waves[0]))
         self.runtime.generate_fragment.assert_not_called()
+        self.runtime.decode_batch.assert_called_once()
 
     def test_only_retry_unfinished_row(self):
         with patch("apps.pacespeech.batch.MING3_MAX_CACHE_LEN", 9):
@@ -66,8 +70,42 @@ class TestMingBatch(unittest.TestCase):
         self.runtime.generate_fragment.assert_called_once_with(
             "abcde", prompt={}, seed=1, steps=5
         )
+        self.assertEqual(len(self.runtime.decode_batch.call_args.args[0]), 1)
         np.testing.assert_array_equal(waves[0], [-1])
         np.testing.assert_array_equal(waves[1], np.arange(1, 9))
+
+    def test_early_stop_waits_for_five_patches_in_both_modes(self):
+        model = self.runtime.model
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap), patch.object(model, "stop_head", wraps=model.stop_head) as stop:
+                waves = generate_batch(
+                    self.runtime, ["abcdefgh", "abcdefghi"], prompt={}, seeds=[1, 2],
+                    steps=10, overlap=overlap,
+                )
+                stop.assert_called_once()
+                np.testing.assert_array_equal(waves[0], np.arange(8, 13))
+                np.testing.assert_array_equal(waves[1], np.arange(9, 14))
+
+    def test_yield_starts_after_the_pending_patch(self):
+        events = []
+        now = [0.]
+
+        def finish(pending):
+            events.append(pending)
+            now[0] += .02
+
+        with (patch("apps.pacespeech.pace.load_library", return_value=None),
+              patch("apps.pacespeech.pace.perf_counter", side_effect=lambda: now[0]),
+              patch("apps.pacespeech.pace.sleep", side_effect=events.append),
+              patch.object(mx, "eval", side_effect=finish), Pace("balanced") as pace):
+            now[0] += .05
+            pace.checkpoint("free")
+            self.assertEqual(events, [])
+            pace.budget = .8
+            now[0] += .05
+            pace.checkpoint("busy")
+        self.assertEqual(events[0], "busy")
+        self.assertAlmostEqual(events[1], .07 * .25)
 
     def test_noise_follows_single_sampler_even_after_row_removal(self):
         seeds = [19, 27, 2]
