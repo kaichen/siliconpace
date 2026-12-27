@@ -188,8 +188,15 @@ enum DropInput {
     func inUse(_ item: ModelSpec) -> Bool {
         job?.modelID == item.id || service.active?.asrID == item.id || service.active?.ttsID == item.id
     }
+    var missingModels: [ToolKind] {
+        let requested = page.tool.map { [$0] } ?? (page == .service ? ToolKind.allCases : [])
+        return requested.filter { models.selected($0) == nil }
+    }
+    func prepareModels() {
+        if models.current != nil { page = .models }
+        else if !missingModels.isEmpty { showingSetup = true }
+    }
     func prepare() {
-        showingSetup = models.available.isEmpty && !UserDefaults.standard.bool(forKey: "didSetup")
         if models.selected(.transcribe) == nil && models.selected(.speech) != nil { page = .speech }
     }
     func notice(_ text: String) {
@@ -362,13 +369,12 @@ enum DropInput {
                     } else {
                         let source = folder.appendingPathComponent("Input.txt")
                         try text.write(to: source, atomically: true, encoding: .utf8)
-                        var args = ["-B", "-m", "apps.pacespeech", "synthesize", "--model", model.input.path,
+                        var args = ["synthesize", "--model", model.input.path,
                                     "--precision", model.id, "--input", source.path, "--language", language,
                                     "--pace", resource.rawValue, "--output-dir", result.path]
                         if selectedVoice == "instruct" { args += ["--instruct", style] }
                         else if selectedVoice != "auto" { args += ["--voice", selectedVoice] }
-                        let python = Locations.engine.appendingPathComponent("apps/pacespeech/.venv/bin/python")
-                        code = try await engine.run(python, args, log: log)
+                        code = try await engine.run(Locations.engine.appendingPathComponent("build/pacespeech"), args, log: log)
                     }
                     try Task.checkCancellation()
                     guard code == 0 else {

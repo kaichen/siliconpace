@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_audio.tts.models.bailingmm.bailingmm import Aggregator, FlowLoss
 
-from apps.pacespeech.fast_flow import install_fast_flow
+from tools.ming_reference.fast_flow import install_fast_flow
 
 
 class FastFlowTest(unittest.TestCase):

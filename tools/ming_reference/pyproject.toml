@@ -1,7 +1,7 @@
 [project]
-name = "pacespeech"
+name = "ming-reference"
 version = "0.1.0"
-description = "Local Ming-3.0 speech synthesis on Apple silicon"
+description = "Development reference for Ming quantization and numerical regression tests"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "mlx-audio==0.6.12",

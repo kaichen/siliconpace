@@ -7,7 +7,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx_audio.tts.models.bailingmm.bailingmm import Attention
 
-from apps.pacespeech.fast_projection import _attention, _join, _short_attention
+from tools.ming_reference.fast_projection import _attention, _join, _short_attention
 
 
 def fp64(a):

@@ -5,7 +5,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
 import json
-import os
 import plistlib
 import re
 import shutil
@@ -14,6 +13,7 @@ from catalog import catalog
 
 MAC = Path(__file__).resolve().parents[1]
 ROOT = MAC.parents[1]
+ENGINES = ("pacetranscribe", "pacespeech", "paceapi")
 
 
 def run(*args, **kwargs):
@@ -27,12 +27,8 @@ def output(*args):
 def copy(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
-    shutil.copymode(source, target)
-
-
-def tree(source, target, *exclude):
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns(
-        "__pycache__", "*.pyc", ".DS_Store", "*.gguf", "*.safetensors", "*.onnx", *exclude))
+    # SwiftPM checkouts are read-only. Keep the staged copy writable for --quick.
+    target.chmod(source.stat().st_mode | 0o200)
 
 
 def package_ffmpeg(tools):
@@ -80,45 +76,29 @@ def package_ffmpeg(tools):
         raise RuntimeError("PaceAPI requires FFmpeg with the fd input protocol.")
 
 
-def package_runtime(engine):
-    # Use the lockfile in a dedicated build environment, never a user site-packages directory.
-    speech = ROOT / "apps/pacespeech"
-    deps = engine.parent / "dependencies"
-    env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(deps))
-    run("uv", "sync", "--project", speech, "--frozen", "--python", "3.12",
-        "--managed-python", "--no-dev", env=env)
-    py = Path(output(deps / "bin/python", "-I", "-c", "import sys; print(sys.base_prefix)"))
-    venv = engine / "apps/pacespeech/.venv"
-    copy(py / "bin/python3.12", venv / "bin/python")
-    tree(py / "lib/python3.12", venv / "lib/python3.12", "site-packages", "ensurepip", "idlelib", "turtledemo")
-    for lib in (py / "lib").glob("*.dylib"):
-        copy(lib, venv / "lib" / lib.name)
-    tree(deps / "lib/python3.12/site-packages", venv / "lib/python3.12/site-packages")
-    run(venv / "bin/python", "-IB", "-c",
-        "from pathlib import Path; import sys, transformers; "
-        "assert Path(sys.prefix).resolve() == Path(sys.executable).resolve().parents[1]")
-
-    node = Path(output("node", "-p", "process.execPath"))
-    if int(output(node, "-p", "process.versions.node.split('.')[0]")) < 22:
-        raise RuntimeError("Node 22 or newer required")
-    copy(node, engine / "tools/node")
-    license_path = node.parents[1] / "LICENSE"
-    if license_path.exists():
-        copy(license_path, engine / "Licenses/node/LICENSE")
-    api = engine / "apps/paceapi"
-    for name in ("package.json", "package-lock.json"):
-        copy(ROOT / "apps/paceapi" / name, api / name)
-    run("npm", "ci", "--prefix", api, "--ignore-scripts", "--no-audit", "--no-fund")
-    package_ffmpeg(engine / "tools")
+def package_api(engine, build):
+    api = ROOT / "apps/paceapi"
+    copy(api / "index.html", engine / "apps/paceapi/index.html")
+    scratch = build / "paceapi-swift"
+    for pin in json.loads((api / "Package.resolved").read_text())["pins"]:
+        checkout = scratch / "checkouts" / pin["identity"]
+        licenses = engine / "Licenses" / checkout.name
+        copy(checkout / "LICENSE.txt", licenses / "LICENSE.txt")
+        for pattern in ("NOTICE*", "Sources/**/LICENSE*", "Sources/**/NOTICE*"):
+            for notice in checkout.glob(pattern):
+                copy(notice, licenses / notice.relative_to(checkout))
+    # Ship the privacy manifest of the linked NIOPosix target in its SwiftPM bundle.
+    bundle = scratch / "release/swift-nio_NIOPosix.bundle"
+    shutil.copytree(bundle, engine.parent / bundle.name, dirs_exist_ok=True)
 
 
 def include_project(engine, build):
-    for name in ["pacetranscribe", "libsiliconpace_pace.dylib"]:
+    package_api(engine, build)
+    for name in ENGINES:
         copy(build / name, engine / "build" / name)
-    for name in ["engines.mjs", "server.mjs", "requests.mjs", "index.html"]:
-        copy(ROOT / "apps/paceapi" / name, engine / "apps/paceapi" / name)
-    for f in (ROOT / "apps/pacespeech").glob("*.py"):
-        copy(f, engine / "apps/pacespeech" / f.name)
+    crisp_license = ROOT / "third_party/CrispASR/LICENSE"
+    if crisp_license.is_file():
+        copy(crisp_license, engine / "Licenses/CrispASR/LICENSE")
     catalog_path = engine.parent / "Models.json"
     catalog_path.write_text(json.dumps(catalog(), ensure_ascii=False, indent=2) + "\n")
     header = (build / "generated/coreml_export.hpp").read_text()
@@ -127,10 +107,9 @@ def include_project(engine, build):
 
 
 def minimum_system(engine):
-    # The Python wheels, FFmpeg and compiled CLI can each require a newer
-    # deployment target than the UI. Let Finder enforce the actual minimum.
-    binaries = [engine / "build/pacetranscribe", engine / "tools/node", engine / "tools/ffmpeg",
-                engine / "apps/pacespeech/.venv/bin/python", *engine.rglob("*.dylib"), *engine.rglob("*.so")]
+    # Honor the deployment targets of all bundled engines and FFmpeg.
+    binaries = [engine / "build" / name for name in ENGINES]
+    binaries += [engine / "tools/ffmpeg", *engine.rglob("*.dylib")]
     commands = output("otool", "-arch", "arm64", "-l", *binaries)
     versions = re.findall(r"^\s*minos\s+(\d+(?:\.\d+)*)", commands, re.MULTILINE)
     for path in re.findall(r"cmd LC_(?:LOAD|LOAD_WEAK|REEXPORT)_DYLIB\s+cmdsize \d+\s+name (/.+?) \(offset", commands):
@@ -152,15 +131,21 @@ def build_app(build, testing, quick):
     resources = contents / "Resources"
     engine = resources / "Engine"
     target = contents / "MacOS/SiliconPace"
+    for name in ENGINES:
+        run("lipo", "-verify_arch", "arm64", build / name)
     if not quick:
         with TemporaryDirectory(dir=build) as tmp:
             runtime = Path(tmp) / "Engine"
-            package_runtime(runtime)
+            package_ffmpeg(runtime / "tools")
             if engine.exists():
                 shutil.rmtree(engine)
             resources.mkdir(parents=True, exist_ok=True)
             runtime.rename(engine)
-    if not (engine / "tools/node").exists():
+    elif (not (engine / "build/pacespeech").is_file()
+          or not (engine / "tools/ffmpeg").is_file()
+          or any(p.name != "paceapi" for p in (engine / "apps").iterdir())
+          or any(p.name != "ffmpeg" and p.suffix != ".dylib" for p in (engine / "tools").iterdir())
+          or any(p.name not in ENGINES for p in (engine / "build").iterdir())):
         raise RuntimeError("Run a full macOS build before --quick")
     include_project(engine, build)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +153,7 @@ def build_app(build, testing, quick):
                 CFBundleDisplayName="SiliconPace", CFBundlePackageType="APPL",
                 CFBundleIdentifier="com.siliconpace.mac" + (".qa" if testing else ""),
                 CFBundleIconFile="AppIcon", CFBundleDevelopmentRegion="zh_CN",
-                CFBundleShortVersionString="0.1.0", CFBundleVersion="1",
+                CFBundleShortVersionString="0.1.1", CFBundleVersion="2",
                 LSMinimumSystemVersion=minimum_system(engine), NSHighResolutionCapable=True,
                 NSPrincipalClass="NSApplication", LSApplicationCategoryType="public.app-category.productivity",
                 NSLocalNetworkUsageDescription="让同一局域网中的设备访问你主动开启的语音服务。",

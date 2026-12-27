@@ -141,7 +141,7 @@ struct ModelChoice: View {
                               selected.name.replacingOccurrences(of: "Ming · ", with: ""))
                 }.buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("选择模型")
             } else {
-                Button("选择并下载…") { studio.page = .models }.buttonStyle(.link)
+                Button(library.current == nil ? "选择并下载…" : "查看下载") { studio.prepareModels() }.buttonStyle(.link)
             }
         }
     }
@@ -163,8 +163,15 @@ struct PrimaryAction: View {
                 Button("取消") { studio.stop() }.disabled(job.cancelling)
             }
         } else if studio.models.selected(kind) == nil {
-            Button("准备模型…") { studio.page = .models }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+            if let id = studio.models.current, let model = ModelSpec.all.first(where: { $0.id == id }) {
+                let library = studio.models
+                ProgressView(value: Double(min(library.completedBytes, model.bytes)), total: Double(model.bytes))
+                    .frame(width: 100).help(library.message)
+                Button("查看下载") { studio.page = .models }
+            } else {
+                Button("准备模型…") { studio.prepareModels() }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+            }
         } else {
             Button {
                 studio.start()

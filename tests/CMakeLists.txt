@@ -55,12 +55,16 @@ if(EXISTS "${REF}/build/ggml/src/libggml.dylib")
     target_include_directories(bench_kernels PRIVATE "${REF}/ggml/include")
 endif()
 
+add_executable(speech_numerics speech_numerics.cpp
+    ../src/speech/noise.cpp ../src/speech/wave.cpp)
+target_include_directories(speech_numerics PRIVATE ../src/speech)
+target_link_libraries(speech_numerics PRIVATE ${ACCELERATE})
+add_test(NAME speech_numerics COMMAND speech_numerics)
+
 add_test(NAME pacespeech_fetch COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_ming_tts.py")
-# Never install speech dependencies or download a checkpoint during CTest.
-set(SPEECH_PYTHON "${PROJECT_SOURCE_DIR}/apps/pacespeech/.venv/bin/python")
-if(EXISTS "${SPEECH_PYTHON}")
-    add_test(NAME pacespeech_runtime COMMAND "${SPEECH_PYTHON}" -B -m unittest discover
-        -s tests -p "test_pacespeech*.py")
-    set_tests_properties(pacespeech_runtime PROPERTIES
-        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" ENVIRONMENT "HF_HUB_OFFLINE=1" RUN_SERIAL TRUE)
-endif()
+# The native speech CLI and worker run offline. Missing local weights skip
+# this integration check without installing dependencies or fetching anything.
+add_test(NAME pacespeech_runtime COMMAND Python3::Interpreter -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_speech_native.py" $<TARGET_FILE:pacespeech>
+    "${PROJECT_SOURCE_DIR}/models/ming-3.0-tts-0.5b")
+set_tests_properties(pacespeech_runtime PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 210)

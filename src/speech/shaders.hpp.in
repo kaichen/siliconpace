@@ -1,0 +1,7 @@
+#pragma once
+namespace ming {
+inline constexpr char shaders[] = R"metal(
+@SPEECH_LINEAR@
+@SPEECH_OPS@
+)metal";
+}

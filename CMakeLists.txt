@@ -62,18 +62,44 @@ target_link_libraries(siliconpace_core PUBLIC ${FOUNDATION} ${APPKIT} ${METAL} $
 add_executable(pacetranscribe apps/pacetranscribe/main.cpp)
 target_link_libraries(pacetranscribe PRIVATE siliconpace_core)
 
-# Keep the speech runtime optional. The launcher resolves its source tree
-# and only prepares its isolated MLX environment when invoked.
-add_custom_target(pacespeech ALL
-    DEPENDS siliconpace_pace
-    COMMAND "${CMAKE_COMMAND}" -E create_symlink
-            "${CMAKE_CURRENT_SOURCE_DIR}/apps/pacespeech/launch"
-            "${CMAKE_CURRENT_BINARY_DIR}/pacespeech"
-    VERBATIM)
+# Compile the Ming kernels with Metal on the target GPU. Only these dedicated
+# kernels ship with the executable, no prebuilt general-purpose shader library.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/speech/linear.metal src/speech/ops.metal)
+file(READ "src/speech/linear.metal" SPEECH_LINEAR)
+file(READ "src/speech/ops.metal" SPEECH_OPS)
+configure_file(src/speech/shaders.hpp.in generated/speech_shaders.hpp @ONLY)
+set(MING_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/ming_manifest.hpp")
+add_custom_command(OUTPUT "${MING_HEADER}"
+    COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-ming.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${MING_HEADER}"
+    DEPENDS cmake/embed-ming.py scripts/fetch_ming_tts.py VERBATIM)
+add_executable(pacespeech $<TARGET_OBJECTS:pace_objects> "${MING_HEADER}"
+    apps/pacespeech/main.mm src/speech/prepare.mm src/speech/prompt.mm src/speech/metal.mm
+    src/speech/model.mm src/speech/noise.cpp src/speech/wave.cpp src/model/gguf.cpp)
+target_include_directories(pacespeech PRIVATE include src src/speech "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_compile_options(pacespeech PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+    -Wall -Wextra $<$<CONFIG:Release>:-O3>)
+target_link_libraries(pacespeech PRIVATE ${FOUNDATION} ${APPKIT} ${METAL} ${ACCELERATE})
+target_link_options(pacespeech PRIVATE -Wl,-dead_strip)
+
+# Build the server only when requested. SwiftPM locks the HTTP parser and
+# transport dependencies, and writes all build products under the CMake tree.
+set(PACEAPI_SCRATCH "${CMAKE_CURRENT_BINARY_DIR}/paceapi-swift")
+add_custom_target(paceapi
+    DEPENDS pacetranscribe pacespeech
+    COMMAND xcrun swift build --package-path "${CMAKE_CURRENT_SOURCE_DIR}/apps/paceapi"
+            --scratch-path "${PACEAPI_SCRATCH}" --only-use-versions-from-resolved-file
+            -c release -Xswiftc -Osize --product paceapi
+    COMMAND "${CMAKE_COMMAND}" -E copy "${PACEAPI_SCRATCH}/release/paceapi" paceapi.staged
+    COMMAND /usr/bin/strip -x paceapi.staged
+    COMMAND /usr/bin/codesign --force --sign - paceapi.staged
+    COMMAND "${CMAKE_COMMAND}" -E rename paceapi.staged paceapi
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    USES_TERMINAL VERBATIM)
 
 # Native app packaging is opt-in. Runtime dependencies and models stay out of Git.
 add_custom_target(siliconpace_mac
-    DEPENDS pacetranscribe siliconpace_pace
+    DEPENDS paceapi
     COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/apps/macos/Tools/build.py"
             "${CMAKE_CURRENT_BINARY_DIR}"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

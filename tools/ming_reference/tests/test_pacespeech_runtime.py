@@ -1,4 +1,4 @@
-"""Run with apps/pacespeech/.venv/bin/python -m unittest discover -s tests -p test_pacespeech_runtime.py."""
+"""Run with tools/ming_reference/.venv/bin/python -m unittest discover -s tools/ming_reference/tests -p test_pacespeech_runtime.py."""
 
 from types import SimpleNamespace
 import unittest
@@ -7,7 +7,7 @@ import mlx.core as mx
 import numpy as np
 from mlx_audio.tts.models.bailingmm import Model
 
-from apps.pacespeech.runtime import MingRuntime, prepare_prompt, split_text
+from tools.ming_reference.runtime import MingRuntime, prepare_prompt, split_text
 
 
 class TinyMing:

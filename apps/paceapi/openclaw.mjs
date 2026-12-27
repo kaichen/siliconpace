@@ -1,8 +1,9 @@
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir, networkInterfaces, tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
+import { homedir, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { decode, encode, Engines } from './engines.mjs';
+import { fileURLToPath } from 'node:url';
 
 const apiKeyPath = () => join(homedir(), '.config/siliconpace/api.key');
 
@@ -28,22 +29,59 @@ async function post(config, route, body, timeoutMs) {
   return response;
 }
 
-// Optional last resort when the daemon and the existing providers all
-// fail. Reuse the installed engines without a second resident worker.
+// Optional last resort. Keep provider credentials out of child processes,
+// and speech content out of argv and diagnostic output.
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const binary = join(root, 'build', 'paceapi');
 let running = false;
-async function direct(signal, work) {
+
+async function direct(args, input, timeoutMs, signal) {
   if (running) throw new Error('Local speech fallback is busy.');
+  if (typeof input !== 'string' && !(input instanceof Uint8Array)) throw new Error('Invalid speech input.');
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  stop.throwIfAborted();
   running = true;
-  const engines = new Engines({ batchSize: '4' });
-  let dir;
   try {
-    dir = await mkdtemp(join(tmpdir(), 'paceapi-local-'));
-    signal.throwIfAborted();
-    return await work(engines, dir);
+    const env = {};
+    for (const key of ['HOME', 'PATH', 'TMPDIR', 'USER', 'LANG', 'LC_ALL']) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+    const child = spawn(binary, ['--direct', ...args, '--batch-size', '4'], {
+      cwd: root, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const chunks = [];
+    let killTimer, failed = false;
+    function terminate() {
+      if (!child.pid || killTimer) return;
+      child.kill('SIGTERM'); // Let PaceAPI cancel workers and remove temporary files.
+      killTimer = setTimeout(() => {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already exited. */ }
+      }, 1500);
+    }
+    function fail() {
+      failed = true;
+      terminate();
+    }
+    stop.addEventListener('abort', terminate, { once: true });
+    try {
+      const code = await new Promise(resolve => {
+        child.once('error', fail);
+        child.once('close', resolve);
+        child.stdout.on('data', chunk => chunks.push(chunk));
+        child.stdout.once('error', fail);
+        child.stdin.once('error', fail);
+        child.stdin.end(input);
+      });
+      stop.throwIfAborted();
+      if (failed || code !== 0) throw new Error('Local speech fallback failed.');
+      return Buffer.concat(chunks);
+    } finally {
+      stop.removeEventListener('abort', terminate);
+      clearTimeout(killTimer);
+    }
   } finally {
-    engines.close();
     running = false;
-    if (dir) await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -52,17 +90,13 @@ function registerVoice(api, config, offline) {
   api.registerSpeechProvider({
     id, label: offline ? 'SiliconPace (direct)' : 'PaceAPI',
     defaultModel: 'pacespeech', autoSelectOrder: offline ? 1000 : 1,
-    isConfigured: () => offline || existsSync(apiKeyPath()),
-    async synthesize({ text, target, timeoutMs = 60000 }) {
+    isConfigured: () => existsSync(offline ? binary : apiKeyPath()),
+    async synthesize({ text, target, signal, timeoutMs = 60000 }) {
       const voiceNote = target === 'voice-note';
       const format = voiceNote ? 'opus' : 'mp3';
       let audioBuffer;
       if (offline) {
-        const signal = AbortSignal.timeout(timeoutMs);
-        audioBuffer = await direct(signal, async (engines, dir) => {
-          const { wav } = await engines.speech({ text, language: 'auto', seed: 42 }, dir, signal);
-          return readFile(await encode(wav, format, 1, dir, signal));
-        });
+        audioBuffer = await direct(['speech', '--format', format], text, timeoutMs, signal);
       } else {
         const body = JSON.stringify({ model: 'pacespeech', input: text, response_format: format });
         const response = await post(config, 'speech', body, timeoutMs);
@@ -78,18 +112,13 @@ function registerVoice(api, config, offline) {
   api.registerMediaUnderstandingProvider({
     id, capabilities: ['audio'], defaultModels: { audio: 'pacetranscribe' },
     resolveAuth: () => ({ kind: 'none', source: offline ? 'Local engine' : 'PaceAPI private key file' }),
-    async transcribeAudio({ buffer, language, timeoutMs = 90000 }) {
+    async transcribeAudio({ buffer, language, signal, timeoutMs = 90000 }) {
       const lang = language?.trim().toLowerCase().split(/[-_]/)[0] || 'auto';
       let text;
       if (offline) {
-        const signal = AbortSignal.timeout(timeoutMs);
-        text = await direct(signal, async (engines, dir) => {
-          const input = join(dir, 'upload');
-          await writeFile(input, buffer, { mode: 0o600 });
-          const audio = await decode(input, dir, signal);
-          const result = await engines.transcribe(audio, lang, dir, signal);
-          return result.transcript.text;
-        });
+        if (!/^(auto|[a-z]{2,3})$/.test(lang)) throw new Error('Invalid language.');
+        const result = await direct(['transcriptions', '--language', lang], buffer, timeoutMs, signal);
+        text = result.toString('utf8');
       } else {
         const form = new FormData();
         form.set('model', 'pacetranscribe');

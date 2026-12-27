@@ -4,7 +4,7 @@
 
 ## 初次使用
 
-1. 在「准备本地语音模型」中勾选所需功能。推荐 Full Q8 和 Ming Q8，共约 3.46 GB。较小的 Nano Q8 和 Ming 混合 Q4 共约 1.36 GB。可以只装其中一种，也可以稍后在模型库设置。
+1. 打开应用时无需联网。在「音频转录」或「语音合成」点「准备模型」，确认后只下载该功能所选的版本。在「本地服务」点「准备模型」时，会列出两项功能中仍缺少的模型。Full Q8 和 Ming Q8 合计约 3.46 GB，Nano Q8 和 Ming 混合 Q4 合计约 1.36 GB。
 2. 应用优先查找匹配的本机副本，包括 Hugging Face 缓存和 PaceSpeech 量化缓存。从仓库的 `build/` 启动时也会检查该仓库的 `models/`。预计下载量按候选文件的大小计算，校验失败会补下载。
 3. 默认下载源为 HF Mirror。镜像失败时尝试 Hugging Face，也可以直接选择 Hugging Face。每个版本固定到具体仓库修订和 SHA-256。模型就绪前可以离开模型库，取消后可回到原条目继续下载。
 
@@ -46,7 +46,7 @@
 
 ## 构建和验证
 
-准备 arm64 Mac、Xcode、CMake 3.22+、Python 3.10+、`uv`、独立发行的 Node.js 22+、npm 和带 `fd:` 协议的 Homebrew 或静态 FFmpeg。在仓库根目录执行以下命令。
+准备 arm64 Mac、Xcode（Swift 6.2+）、CMake 3.22+、Python 3.10+ 和带 `fd:` 协议的 Homebrew 或静态 FFmpeg。在仓库根目录执行以下命令。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -54,7 +54,7 @@ cmake --build build --target siliconpace_mac --parallel 4
 open build/SiliconPace.app
 ```
 
-打包工具使用 PaceSpeech 和 PaceAPI 已锁定的依赖，内置 Python、Node、FFmpeg、Metal 引擎和模型清单。可将生成的应用拖到「应用程序」。首次构建需要网络。仅更改 Swift 代码时，运行 `python3 -B apps/macos/Tools/build.py build --quick` 复用上次的运行环境。
+打包工具内置 Swift 服务、两个 C++ / Metal 引擎、FFmpeg 和带 SHA-256 的模型清单。模型单独下载，应用无需 Python、MLX 或 Node.js 运行时。首次构建需要网络获取 SwiftPM 依赖。可将应用拖到「应用程序」。仅更改界面时，运行 `python3 -B apps/macos/Tools/build.py build --quick` 复用已打包的 FFmpeg。
 
 独立的 QA 应用使用另一个 bundle ID。在已登录的图形会话中运行以下命令，测试结果和应用自身的截图会写入隔离目录。默认测试会安装 Nano Q8 和 Ming 混合 Q4。只看界面时可将循环改为仅执行 `layout`。
 

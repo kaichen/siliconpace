@@ -9,7 +9,7 @@ from unittest.mock import patch
 import mlx.core as mx
 import mlx.nn as nn
 
-from apps.pacespeech import quantize
+from tools.ming_reference import quantize
 
 
 class MingQuantization(unittest.TestCase):

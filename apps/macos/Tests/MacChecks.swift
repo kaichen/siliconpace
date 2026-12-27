@@ -68,7 +68,18 @@ enum MacChecks {
         } else { throw PaceError("Window capture unavailable") }
     }
     static func layout(_ app: Studio, _ window: NSWindow) async throws {
-        app.showingSetup = true
+        if app.models.available.isEmpty {
+            try require(!app.showingSetup && app.models.current == nil, "First launch must stay offline")
+            app.page = .speech
+            try require(app.missingModels == [.speech], "Speech must not fetch ASR")
+            app.page = .transcribe
+            try require(app.missingModels == [.transcribe], "ASR must not fetch speech")
+            app.page = .service
+            try require(app.missingModels.count == 2, "An empty server needs both models")
+            app.page = .speech
+            app.prepareModels()
+            try require(app.showingSetup && app.models.current == nil, "Only download after confirmation")
+        }
         try await pause(0.65)
         if let sheet = window.attachedSheet { try await shot("setup", sheet) }
         app.showingSetup = false

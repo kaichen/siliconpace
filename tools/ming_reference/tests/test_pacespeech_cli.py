@@ -13,8 +13,8 @@ import wave
 
 import numpy as np
 
-from apps.pacespeech import __main__ as cli
-from apps.pacespeech.scheduler import BatchPlanner
+from tools.ming_reference import __main__ as cli
+from tools.ming_reference.scheduler import BatchPlanner
 
 
 Q8 = {"precision": "q8", "weight_bytes": 12000, "quantized_layers": {"8": 12}}
@@ -68,10 +68,10 @@ class SpeechCliTest(unittest.TestCase):
             "--no-fast-flow", "--seed", "4294967295",
         ])
         model = SimpleNamespace(ming3=True, sample_rate=44100, _speaker_embeddings=lambda *a, **kw: [])
-        self.load = self.enterContext(patch("apps.pacespeech.quantize.load_ming", return_value=(model, Q8)))
-        self.enterContext(patch("apps.pacespeech.runtime.split_text", return_value=["第一句。", "第二句。"]))
-        self.batch = self.enterContext(patch("apps.pacespeech.batch.generate_batch"))
-        self.enterContext(patch("apps.pacespeech.pace.load_library", return_value=None))
+        self.load = self.enterContext(patch("tools.ming_reference.quantize.load_ming", return_value=(model, Q8)))
+        self.enterContext(patch("tools.ming_reference.runtime.split_text", return_value=["第一句。", "第二句。"]))
+        self.batch = self.enterContext(patch("tools.ming_reference.batch.generate_batch"))
+        self.enterContext(patch("tools.ming_reference.pace.load_library", return_value=None))
         self.enterContext(redirect_stdout(io.StringIO()))
 
     def test_prepare_and_synthesis_select_the_same_prequantized_folder(self):
@@ -135,8 +135,8 @@ class SpeechCliTest(unittest.TestCase):
     def test_worker_reuses_compiled_model_and_resets_request_options(self):
         second = self.root / "second"
         self.batch.return_value = [np.array([0.2]), np.array([0.3])]
-        with (patch("apps.pacespeech.fast_flow.install_fast_flow", return_value=True) as install,
-              patch("apps.pacespeech.pace.load_library") as load_meter):
+        with (patch("tools.ming_reference.fast_flow.install_fast_flow", return_value=True) as install,
+              patch("tools.ming_reference.pace.load_library") as load_meter):
             lib = load_meter.return_value
             lib.sp_pace_read.return_value = 0
             lib.sp_pace_budget.return_value = 1.0

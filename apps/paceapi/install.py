@@ -16,10 +16,15 @@ def main():
     domain = f"gui/{os.getuid()}"
     plist = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     logs = Path.home() / "Library" / "Logs" / "SiliconPace"
-    node, ffmpeg = shutil.which("node"), shutil.which("ffmpeg")
-    if not node or not ffmpeg:
-        sys.exit("Install Node.js 22+ and FFmpeg before enabling the service.")
-    args = [node, str(ROOT / "apps/paceapi/server.mjs"), *sys.argv[1:]]
+    server = ROOT / "build" / "paceapi"
+    ffmpeg = shutil.which("ffmpeg")
+    if not os.access(server, os.X_OK):
+        sys.exit("Build the server first with cmake --build build --target paceapi.")
+    if not ffmpeg:
+        sys.exit("Install FFmpeg with fd input support before enabling the service.")
+    args = [str(server), *sys.argv[1:]]
+    if any(flag.split("=")[0] == "--direct" for flag in sys.argv[1:]):
+        sys.exit("Direct mode is not a login service.")
     if any(flag in sys.argv[1:] for flag in ("-h", "--help", "--check")):
         sys.exit(subprocess.call(args, cwd=ROOT))
     # Validate the new settings before touching an existing agent.

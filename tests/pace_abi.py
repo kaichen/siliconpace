@@ -1,4 +1,4 @@
-"""Exercise the dylib through the production Python binding without MLX or weights."""
+"""Exercise the dylib through the standalone Python binding without MLX or weights."""
 
 import os
 from pathlib import Path
@@ -6,7 +6,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from apps.pacespeech.pace import Pace
+from tools.ming_reference.pace import Pace
 
 os.environ["SILICONPACE_PACE_LIB"] = sys.argv[1]
 with Pace("eco") as pace:

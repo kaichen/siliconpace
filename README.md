@@ -11,7 +11,7 @@ SiliconPace 在 Apple Silicon Mac 上本地处理语音。可在原生 Mac 应�
 
 ## SiliconPace for Mac
 
-在 Apple Silicon Mac 上准备 Xcode、CMake 3.22+、Python 3.10+、`uv`、Node.js 22+、npm 和支持 `fd:` 的 FFmpeg。在仓库根目录执行以下命令。
+Mac 应用内置两套原生推理引擎、Swift HTTP 服务和 FFmpeg，模型按需下载。构建需要 Apple Silicon Mac、Xcode（Swift 6.2+）、CMake 3.22+、Python 3.10+ 和支持 `fd:` 的 FFmpeg。首次构建时 SwiftPM 会获取锁定的依赖。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -19,7 +19,7 @@ cmake --build build --target siliconpace_mac --parallel 4
 open build/SiliconPace.app
 ```
 
-首次打开可选择下载转录或合成模型。拖入音视频即可转录，拖入一段文字或文稿即可合成。右上角切换节能、均衡和全速。需要为其他客户端提供接口时，在「本地服务」启动 PaceAPI。详见[使用、存储和构建说明](docs/MACOS.md)。
+首次使用「音频转录」或「语音合成」时，点击「准备模型」下载所选版本。应用会先校验本机已有文件。拖入音视频即可转录，拖入文字或文稿即可合成。右上角切换节能、均衡和全速。需要为其他客户端提供接口时，在「本地服务」启动 PaceAPI。详见[使用、存储和构建说明](docs/MACOS.md)。
 
 ## PaceTranscribe
 
@@ -83,31 +83,32 @@ Worker 读取本机可信的 JSONL。首行 `status=ready` 给出模型和 Metal
 
 ## PaceSpeech
 
-[PaceSpeech](docs/PACESPEECH.md) 支持内置音色、自然语言朗读指令、文本文件和标准输入。准备 Apple Silicon Mac、Xcode 工具链、CMake 3.22+、Python 3 和 `uv`，在仓库根目录执行以下命令。
+[PaceSpeech](docs/PACESPEECH.md) 使用 C++ 和 Metal 直接加载 Ming 权重。支持内置音色、自然语言朗读指令、文本文件和标准输入。在仓库根目录执行以下命令。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target pacespeech
-build/pacespeech prepare --prequantized --precision q8
+build/pacespeech prepare --precision q8
 build/pacespeech synthesize --text '早上好，今天的阳光很好，我们一起去公园散步吧。' \
   -l zh --voice 灵小柔 --pace balanced --output-dir runs/speech-demo
 ```
 
-[Hugging Face 上的 PaceSpeech 权重](https://huggingface.co/k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech) 可免登录下载。上面的命令只取 Q8 包（约 1.15 GB），校验 SHA-256 后即可离线合成。使用混合 Q4（约 0.85 GB）时，准备和合成都传 `--precision q4`。如需 BF16 原件或本地量化，运行 `build/pacespeech prepare`。程序根据实际生成耗时和可用的 GPU 功耗数据选择批大小。
+[PaceSpeech 权重](https://huggingface.co/k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech) 可免登录下载。`prepare` 默认通过 HF Mirror 获取 Q8 包（约 1.15 GB），逐文件校验 SHA-256。改用混合 Q4（约 0.85 GB）或 BF16 原件时，准备和合成均传入 `--precision q4` 或 `--precision bf16`。推理可离线执行。
 
 每次使用新输出目录。`speech.wav` 是 44.1 kHz 单声道 PCM 音频，`run.json` 记录原文、音色、权重、各批耗时和实时率（RTF）。
 
-同一个进程需要连续合成多段文本时，使用 [`build/pacespeech worker`](docs/PACESPEECH.md#常驻-worker)。每行输入一个 JSON 请求，Worker 保留模型和已编译的扩散图，每条请求单独写入输出目录。关闭标准输入即可退出。
+需要连续合成时，使用 [`build/pacespeech worker`](docs/PACESPEECH.md#常驻-worker)。每行输入一个 JSON 请求，进程复用只读权重映射、Metal 管线和工作缓冲区，逐请求隔离种子及输出目录。关闭标准输入即可退出。
 
 ## PaceAPI
 
 浏览器可以合成、试听、下载语音，也可以上传录音获取文本。服务提供 OpenAI 风格的 `/v1/audio/speech`、`/v1/audio/transcriptions` 和 `/v1/models`。两个引擎常驻。PaceTranscribe 根据录音长度选择解码批次和编码设备。合成默认返回完整文件，也可用 `stream: true` 接收连续的 PCM、MP3 或 Ogg/Opus 音频。
 
-准备好上面的 Full Q8_0 模型、PaceTranscribe 和 PaceSpeech，再安装 Node.js 22+ 与支持 `fd:` 的 FFmpeg。
+准备好上面的 Full Q8_0 与 Ming Q8 权重，并安装支持 `fd:` 输入的 FFmpeg。以下命令构建 Swift 服务和两个原生引擎。
 
 ```sh
-npm ci --prefix apps/paceapi --ignore-scripts
-node apps/paceapi/server.mjs
+cmake --build build --target paceapi --parallel 4
+build/paceapi --check
+build/paceapi
 ```
 
 打开 [本机语音工作台](http://127.0.0.1:8765/)。首次启动时，服务在 `~/.config/siliconpace/api.key` 生成访问密钥。详见[局域网部署、ANE 配置与 API 示例](docs/PACEAPI.md)。
@@ -119,4 +120,4 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-测试会跳过缺少本地模型或数据的用例。配置 CMake 时若已存在 PaceSpeech 的独立 Python 环境，CTest 会自动加入本地语音合成测试。若已构建本地 `third_party/CrispASR`，CMake 会增加对照测试。
+测试会跳过缺少本地模型或数据的用例。已构建 PaceAPI 时，可运行 `python3 -B -m unittest discover -s tests -p test_paceapi.py` 验证真实 HTTP 接口和转码。已构建 `third_party/CrispASR` 时，CMake 会增加转录对照测试。

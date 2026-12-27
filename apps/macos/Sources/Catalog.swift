@@ -104,7 +104,7 @@ enum Locations {
         let build = Bundle.main.bundleURL.deletingLastPathComponent()
         guard build.lastPathComponent == "build" else { return nil }
         let root = build.deletingLastPathComponent()
-        guard exists(root.appendingPathComponent("apps/pacespeech/pyproject.toml")) else { return nil }
+        guard exists(root.appendingPathComponent("src/speech/model.hpp")) else { return nil }
         return root
     }()
     static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }

@@ -1,32 +1,30 @@
 # PaceAPI
 
-PaceAPI 在一台 Apple Silicon Mac 上提供语音合成与录音转录。浏览器和脚本共用同一组接口。服务只读取预先安装的本地模型，合成和转录都在服务机上完成。
+PaceAPI 用 Swift 和 SwiftNIO 在 Apple Silicon Mac 上提供 HTTP/1.1 服务。浏览器、OpenAI 风格客户端和 OpenClaw 共用同一组接口。服务只读取已准备的本地模型，合成和转录都在服务机上完成。
 
 ## 启动
 
 使用 [SiliconPace for Mac](MACOS.md) 时，可在「本地服务」选择监听地址和端口，启动后拷贝地址和密钥。应用有独立的模型目录与密钥。以下命令适用于单独运行的服务。
 
-准备 Node.js 22+、支持 `fd:` 输入协议的 FFmpeg、CMake、Xcode 命令行工具和 `uv`。按 [PaceTranscribe 说明](../README.md#pacetranscribe) 将 Full Q8_0 权重放到 `models/cohere-transcribe-2-q8_0.gguf`。在仓库根目录执行以下命令。
+准备支持 `fd:` 输入协议的 FFmpeg、CMake 3.22+、Xcode（Swift 6.2+）和构建用 Python 3.10+。按 [PaceTranscribe 说明](../README.md#pacetranscribe) 将 Full Q8_0 权重放到 `models/cohere-transcribe-2-q8_0.gguf`。在仓库根目录执行以下命令。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target pacetranscribe pacespeech --parallel 4
-build/pacespeech prepare --prequantized --precision q8
-npm ci --prefix apps/paceapi --ignore-scripts
-npm test --prefix apps/paceapi
-node apps/paceapi/server.mjs --check
-node apps/paceapi/server.mjs
+cmake --build build --target paceapi --parallel 4
+build/pacespeech prepare --precision q8
+build/paceapi --check
+build/paceapi
 ```
 
 命令行可通过 `--asr-model <GGUF 文件>`、`--speech-model <Ming 模型目录>` 和 `--speech-precision q8|q4` 指定已下载的权重。默认使用 Full Q8_0 和 Ming Q8。
 
-首次准备时下载 [Ming 预量化 Q8 包](PACESPEECH.md#首次准备)。已有本地 Q8 缓存和原件的用户可跳过此步。首次启动服务时自动生成 `~/.config/siliconpace/api.key`，权限为 `0600`，重启后继续使用。可通过 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不将密钥写入浏览器存储。
+命令行首用时用 `prepare` 获取 [Ming Q8 包](PACESPEECH.md#首次准备)。已有匹配的本地量化缓存和原件时可跳过。`--check` 检查网页、可执行文件、FFmpeg 协议、分词器及权重布局，并读取或创建 `~/.config/siliconpace/api.key`（权限 `0600`）。可用 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不会将密钥写入浏览器存储。
 
 默认只监听 `127.0.0.1:8765`。使用 `--host` 指定服务机的内网 IPv4，使用 `--port` 修改端口。网页和 `GET /health` 无需认证。所有 `/v1` 请求都需要 `Authorization: Bearer <API_KEY>`。服务使用 HTTP，只应在可信网络中使用。不要将端口映射到公网。
 
 ### 在内网 Mac 上常驻
 
-在已登录的 macOS 用户会话中运行下列命令。示例使用 `en0`，请按实际网卡选择。安装程序记录当前 Node 和 FFmpeg 路径。切换运行环境或更改参数后重新执行安装命令。
+在已登录的 macOS 用户会话中运行以下命令。示例使用 `en0`，请按实际网卡选择。**升级已有 LaunchAgent** 时，先构建新版本，再沿用原来的地址、端口、密钥路径和模型参数重新运行安装器。安装器会先调用 `build/paceapi --check`，通过后才替换旧任务。`launchd` 直接运行 Swift 二进制文件。
 
 ```sh
 LAN_IP=$(ipconfig getifaddr en0)
@@ -35,7 +33,7 @@ curl --noproxy '*' "http://$LAN_IP:8765/health"
 launchctl print "gui/$(id -u)/com.siliconpace.paceapi"
 ```
 
-服务随用户登录启动，进程异常退出后由 `launchd` 重新拉起。macOS 可能要求允许 Node 接收入站连接。服务日志位于 `~/Library/Logs/SiliconPace/paceapi.log`。使用 `launchctl bootout --wait "gui/$(id -u)/com.siliconpace.paceapi"` 停止当前会话的服务。如需取消登录时启动，再将 `~/Library/LaunchAgents/com.siliconpace.paceapi.plist` 移出该目录。
+服务随用户登录启动，进程异常退出后由 `launchd` 重新拉起。macOS 可能要求允许 PaceAPI 接收入站连接。服务日志位于 `~/Library/Logs/SiliconPace/paceapi.log`。使用 `launchctl bootout --wait "gui/$(id -u)/com.siliconpace.paceapi"` 停止当前会话的服务。如需取消登录时启动，再将 `~/Library/LaunchAgents/com.siliconpace.paceapi.plist` 移出该目录。
 
 ### 启用 ANE
 
@@ -47,10 +45,10 @@ python3 apps/paceapi/install.py --host "$LAN_IP" \
 ```
 
 - 服务默认使用 `--pace balanced --batch-size auto`。`--pace` 同时影响合成与转录。`--batch-size` 仅控制合成。专用 M4 上，可用 `max` 和 `4` 处理多句文本。短文本会按实际句数收缩批次。
-- 服务启动时加载两个常驻 Worker。合成复用 Ming Q8 和已编译的扩散图。`max` 配合固定批宽时，Worker 在就绪前编译该批宽的默认扩散图。首次遇到其他批宽时仍会编译。转录复用 Full Q8_0 映射、分词器和 Metal 管线。35 秒内的录音走 Metal。配置 `--ane-model-dir` 后，Worker 在就绪前加载 Core ML 编码器。若加载失败，将在收到长录音时重试。原生调度器根据设备实测速率分配片段。
+- 启动时并行加载两个常驻 Worker，复用权重映射和 Metal 管线。合成复用时间嵌入。35 秒内的录音走 Metal。配置 `--ane-model-dir` 后，转录 Worker 在就绪前加载 Core ML 编码器。若加载失败，将在收到长录音时重试。原生调度器根据设备实测速率分配片段。
 - ANE 混合转录默认最多 32 个解码槽。仅在 `max`、预计至少 48 段且开始推理时可用内存至少 2 GiB 的情况下提高到 48 槽。`X-SiliconPace-Decoder-Slots` 返回这次请求的解码槽上限。
 - `GET /health` 返回 `busy`、`speech_loaded` 和 `transcription_loaded`。推理中断或超时后，服务终止对应的 Worker。下一次同类请求自动重载，另一侧保留已加载的模型。更换模型或 Core ML 包后需重启服务。
-- 同时最多接纳 4 个音频请求。推理串行执行，传输和音频转换可并行。超出上限返回 `429` 和 `Retry-After`。请求使用独立的临时目录，正常完成或取消后清理上传、音频和文本。
+- 最多接纳 4 个音频请求。推理串行执行，传输和转码可并行。超额返回 `429` 和 `Retry-After`。请求使用独立临时目录，正常完成或取消后清理。默认请求期限为 300 秒，可用 `--timeout-ms` 设置。收到 SIGTERM 或 SIGINT 时，服务停止接收新连接，为在途任务保留最多 30 秒。
 
 ## 客户端接入
 
@@ -141,7 +139,7 @@ auth_header | curl -fsS -N -H @- "$BASE/audio/speech" \
 
 `inbound` 只为收到的语音消息自动生成语音回复。回退由 OpenClaw 控制。**如果配置云端回退，主服务失败时，文本或录音可能交给云端服务处理。**
 
-`directFallback` 默认关闭。启用后，`siliconpace-local` 可以在 HTTP 服务离线时直接调用本机的 Ming Q8 和 Full Q8_0 引擎。它复用同一套权重，需要可用的 Python 环境、原生可执行文件、Metal 和 FFmpeg。关闭该选项时也应移除 `siliconpace-local` 配置项。
+`directFallback` 默认关闭。启用后，`siliconpace-local` 可通过 `build/paceapi --direct` 离线调用 Ming Q8 或 Full Q8_0。该路径只启动所需引擎，使用标准输入和输出，不监听端口。适配器脚本由 OpenClaw 网关加载，PaceAPI 本身无需 JavaScript 运行时。关闭该选项时也应移除 `siliconpace-local` 配置项。
 
 使用和网关相同版本的 CLI 校验配置与运行状态。以下命令仅在本机合成音频，不对外发送消息。
 

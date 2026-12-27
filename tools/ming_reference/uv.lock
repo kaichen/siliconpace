@@ -367,7 +367,7 @@ wheels = [
 ]
 
 [[package]]
-name = "pacespeech"
+name = "ming-reference"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

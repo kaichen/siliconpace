@@ -7,22 +7,23 @@
 | 应用 | CPU | 加速器 | 输出 |
 | --- | --- | --- | --- |
 | [PaceTranscribe](ANE_ADAPTIVE.md) | 读取 PCM、切段、计算 Mel、估计两端完工时间 | Metal 编解码。Full 可用 Core ML 并行编码 | 按输入顺序发布文本和分段 |
-| [PaceSpeech](PACESPEECH.md) | 拆分文本、准备提示词、决定下一批并发数 | MLX Metal 生成语音特征并解码波形 | 按输入顺序写入 WAV |
+| [PaceSpeech](PACESPEECH.md) | Qwen2 分词、独立噪声序列、动态批处理和逆变换 | Metal 执行 Qwen2、扩散、聚合和 AudioVAE | 按输入顺序写入 WAV 或流式 PCM |
+| [PaceAPI](PACEAPI.md) | SwiftNIO 接收 HTTP，分离传输、转码和推理 | 复用两个常驻引擎，串行使用设备 | 完整音频、流式音频、文本或 JSON |
 
 PaceTranscribe 只读映射 GGUF。启用 `--ane-adaptive` 后，首批 Metal 编码与 Core ML 加载重叠。缺少匹配的编码器时，本次继续走 Metal，后台准备下次可用的包。CPU 用实际服务时间更新估计，只有缩短预计总耗时才向 GPU 增派编码任务。
 
 CPU 将实数输入的首级 FFT 蝶形与取样合并，保持后续运算顺序。Full Q8_0 的默认多槽吞吐路径以 FP16 存储 Cross-KV，在同一线程组中以 FP32 累加交叉注意力。解码器按活跃行数选择 `ff.down` 权重块。33 至 64 行复用同一块 Q8 权重，保留 FP32 激活和累加。
 
-PaceSpeech 从本地权重载入 Ming。每段拥有独立种子、提示和停止条件。批量生成按声学片段检查预算。需要退让时，先等已提交的 GPU 任务完成，再开始计时。AudioVAE 在填充占比不超过 25% 时合并处理多段，按真实长度截断后批量执行 GPU 逆变换。常驻 Worker 跨请求复用权重与已编译的图。两款应用分别缓存权重与调度统计，切换 `--pace` 不会重新打包权重。
+PaceSpeech 只读映射 BF16、Q8 或混合 Q4 的 safetensors。未按字对齐的量化矩阵通过字节偏移读取，单独对齐必要的 BF16 字段。每段拥有独立的 KV 区间、噪声序列和停止条件。AudioVAE 按真实长度拼接帧，张量索引将注意力与插值限制在各自片段内。CPU 用 Accelerate 完成逆变换和重叠相加。常驻 Worker 复用权重、Metal 管线与时间嵌入。
 
 ## 共享采样
 
-[pace.h](../include/siliconpace/pace.h) 定义 C ABI。[实现](../src/pace/pace.mm) 编译一次，直接链接进转录程序，同时生成 `libsiliconpace_pace.dylib` 供 [ctypes](../apps/pacespeech/pace.py) 调用。转录程序可单独分发。
+[pace.h](../include/siliconpace/pace.h) 定义 C ABI。[实现](../src/pace/pace.mm) 编译一次，直接链接进两个原生引擎，也可生成 `libsiliconpace_pace.dylib` 供 [ctypes](../tools/ming_reference/pace.py) 调用。
 
-配置 CMake 后，运行 `cmake --build build --target siliconpace_pace` 可单独构建采样库。C 和 C++ 可链接 `siliconpace_pace` 目标，最小示例见 [pace.c](../tests/pace.c)。直接使用 Python 绑定时，将 `SILICONPACE_PACE_LIB` 指向 `build/libsiliconpace_pace.dylib` 的绝对路径。PaceSpeech 启动器自动设置该变量。
+配置 CMake 后，运行 `cmake --build build --target siliconpace_pace` 可单独构建采样库。C 和 C++ 可链接 `siliconpace_pace` 目标，最小示例见 [pace.c](../tests/pace.c)。直接使用 Python 绑定时，将 `SILICONPACE_PACE_LIB` 指向 `build/libsiliconpace_pace.dylib` 的绝对路径。
 
 1. 调用 `sp_pace_create()` 建立采样订阅。由同一个提交线程负责读取和销毁。常驻 Worker 在每次请求前调用 `sp_pace_reset()` 重新取基线，清空压力状态，排除请求之间的空闲时间。
-2. 在已有的工作边界调用 `sp_pace_read()`。两次成功读数至少相隔 100 ms。返回 0 时保留累计 GPU 执行时间，返回 1 时清零并处理新样本。MLX 缺少命令计时，传入 -1。
+2. 在已有的工作边界调用 `sp_pace_read()`。两次成功读数至少相隔 100 ms。返回 0 时保留累计 GPU 执行时间，返回 1 时清零并处理新样本。两个原生引擎都能提供命令缓冲区的 GPU 执行时间。外部调用者无法获取时传入 -1。
 3. `sp_pace_budget()` 返回相对正常工作预算的比例。任务结束调用 `sp_pace_destroy()`。
 
 IOReport 提供整机 GPU 能量和内存控制器 DCS 读写字节。能量差除以纳秒得到 W，字节差除以纳秒得到十进制 GB/s。总流量只使用总读写计数器。CPU、GPU 和 ANE 各域单列。系统热状态来自 [ProcessInfo](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum)。

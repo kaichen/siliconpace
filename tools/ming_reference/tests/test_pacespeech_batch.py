@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 import mlx.core as mx
 import numpy as np
 
-from apps.pacespeech.batch import _noise, generate_batch
-from apps.pacespeech.pace import Pace
+from tools.ming_reference.batch import _noise, generate_batch
+from tools.ming_reference.pace import Pace
 
 
 class TinyModel:
@@ -63,7 +63,7 @@ class TestMingBatch(unittest.TestCase):
         self.runtime.decode_batch.assert_called_once()
 
     def test_only_retry_unfinished_row(self):
-        with patch("apps.pacespeech.batch.MING3_MAX_CACHE_LEN", 9):
+        with patch("tools.ming_reference.batch.MING3_MAX_CACHE_LEN", 9):
             waves = generate_batch(
                 self.runtime, ["abcde", "a"], prompt={}, seeds=[1, 2], steps=5
             )
@@ -94,9 +94,9 @@ class TestMingBatch(unittest.TestCase):
             events.append(pending)
             now[0] += .02
 
-        with (patch("apps.pacespeech.pace.load_library", return_value=None),
-              patch("apps.pacespeech.pace.perf_counter", side_effect=lambda: now[0]),
-              patch("apps.pacespeech.pace.sleep", side_effect=events.append),
+        with (patch("tools.ming_reference.pace.load_library", return_value=None),
+              patch("tools.ming_reference.pace.perf_counter", side_effect=lambda: now[0]),
+              patch("tools.ming_reference.pace.sleep", side_effect=events.append),
               patch.object(mx, "eval", side_effect=finish), Pace("balanced") as pace):
             now[0] += .05
             pace.checkpoint("free")

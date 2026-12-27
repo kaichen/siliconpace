@@ -21,17 +21,13 @@ import Observation
         child.arguments = args
         child.currentDirectoryURL = Locations.engine
         var env = ProcessInfo.processInfo.environment
-        for name in ["PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "NODE_PATH", "VIRTUAL_ENV",
-                     "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"] { env.removeValue(forKey: name) }
+        env.removeValue(forKey: "HF_TOKEN")
+        env.removeValue(forKey: "HUGGING_FACE_HUB_TOKEN")
         let paths = [Locations.engine.appendingPathComponent("tools").path, "/usr/bin", "/bin",
                      "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin",
                      Locations.home.appendingPathComponent(".local/bin").path,
                      Locations.home.appendingPathComponent(".local/share/mise/shims").path]
         env["PATH"] = paths.joined(separator: ":")
-        env["PYTHONNOUSERSITE"] = "1"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["HF_HUB_OFFLINE"] = "1"
-        env["SILICONPACE_PACE_LIB"] = Locations.engine.appendingPathComponent("build/libsiliconpace_pace.dylib").path
         child.environment = env
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = writer
@@ -137,8 +133,7 @@ enum ServiceState: String { case stopped = "已停止", starting = "启动中", 
         state = .starting
         UserDefaults.standard.set(port, forKey: "servicePort")
         let engine = Locations.engine
-        var args = [engine.appendingPathComponent("apps/paceapi/server.mjs").path,
-                    "--host", conf.host, "--port", String(conf.port), "--pace", pace.rawValue,
+        var args = ["--host", conf.host, "--port", String(conf.port), "--pace", pace.rawValue,
                     "--key-file", Locations.key.path, "--asr-model", asr.input.path,
                     "--speech-model", speech.input.path, "--speech-precision", speech.id]
         if ane, let cache = Accelerator.cache(for: asr) { args += ["--ane-model-dir", cache.path] }
@@ -157,7 +152,7 @@ enum ServiceState: String { case stopped = "已停止", starting = "启动中", 
             guard state == .starting else { return }
             ping = Task { await self.monitor(conf) }
             do {
-                _ = try await process.run(engine.appendingPathComponent("tools/node"), args, log: log)
+                _ = try await process.run(engine.appendingPathComponent("build/paceapi"), args, log: log)
                 if state != .stopping && error == nil {
                     let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
                     if text.contains("EADDRINUSE") { error = "端口 \(conf.port) 已被其他服务占用。请更换端口。" }
@@ -224,7 +219,7 @@ enum ServiceState: String { case stopped = "已停止", starting = "启动中", 
     }
 
     // Check the chosen local binding before allocating two resident workers.
-    // The Node listener still owns the final bind and handles a competing start.
+    // The service still owns the final bind and handles a competing start.
     private static func canListen(_ config: ServiceConfig) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }

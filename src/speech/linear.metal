@@ -1,0 +1,248 @@
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+struct ming_linear_params { uint M, N, K, hasBias, shift; };
+
+#define MING_LINEAR_ARGS \
+    device const bfloat *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
+    device const bfloat *scales [[buffer(2)]], device const bfloat *offsets [[buffer(3)]], \
+    device const bfloat *bias [[buffer(4)]], device bfloat *y [[buffer(5)]], \
+    constant ming_linear_params &p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+
+inline bfloat ming_linear_result(float v, device const bfloat *bias, uint n, uint hasBias) {
+    bfloat rounded = bfloat(v);
+    return hasBias ? bfloat(float(rounded) + float(bias[n])) : rounded;
+}
+
+// MLX packs consecutive values from the least significant bits of a uint32.
+template<uint Bits>
+inline float4 ming_weight4(device const uchar *w, device const bfloat *scales,
+                           device const bfloat *offsets, uint i) {
+    if (Bits == 16)
+        return float4(*reinterpret_cast<device const packed_bfloat4 *>(w + i*2));
+    float4 q;
+    if (Bits == 8) {
+        q = float4(*reinterpret_cast<device const packed_uchar4 *>(w+i));
+    } else {
+        ushort v = ushort(w[i/2]) | (ushort(w[i/2+1]) << 8);
+        q = float4((ushort4(v) >> ushort4(0,4,8,12)) & 15);
+    }
+    return q * float(scales[i/64]) + float(offsets[i/64]);
+}
+
+// Reproduce the reference QMV/QMM transition for Ming's projection sizes.
+// The larger matrix path rounds unpacked weights to BF16 before the dot product.
+inline bool ming_round_weight(constant ming_linear_params &p) {
+    return p.M > (max(p.N, p.K) >= 4096 ? 16 : 13);
+}
+
+template<uint Bits>
+inline float4 ming_matrix_weight(float4 value, constant ming_linear_params &p) {
+    return Bits != 16 && ming_round_weight(p) ? float4(bfloat4(value)) : value;
+}
+
+// Each output channel shares its reduction across four SIMD groups.
+template<uint Bits>
+kernel void ming_mv(MING_LINEAR_ARGS) {
+    w += p.shift;
+    threadgroup float partial[4];
+    const uint n = tile.x;
+    if (n >= p.N) return;
+    device const bfloat *row = x + tile.y*p.K;
+    float acc = 0;
+    if (p.K % 4 == 0) {
+        for (uint k = (lane+sg*32)*4; k < p.K; k += 512) {
+            float4 a = float4(*reinterpret_cast<device const packed_bfloat4 *>(row+k));
+            acc += dot(a, ming_weight4<Bits>(w, scales, offsets, n*p.K+k));
+        }
+    } else if (Bits == 16) {
+        auto weights = reinterpret_cast<device const bfloat *>(w);
+        for (uint k = lane + sg*32; k < p.K; k += 128)
+            acc += float(row[k])*float(weights[n*p.K+k]);
+    }
+    acc = simd_sum(acc);
+    if (!lane) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane)
+        y[tile.y*p.N+n] = ming_linear_result((partial[0]+partial[1])+(partial[2]+partial[3]), bias, n, p.hasBias);
+}
+
+// Stage a 32x32 tile of each operand. Four SIMD groups each accumulate
+// a 16x16 quadrant and reuse the same dequantized weights across all rows.
+template<uint Bits>
+kernel void ming_mm(MING_LINEAR_ARGS) {
+    w += p.shift;
+    threadgroup float a[32*32], b[32*32];
+    const uint tid = sg*32+lane, m = tile.y*32, n = tile.x*32;
+    const uint r = (sg/2)*16, c = (sg%2)*16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i=0; i<2; ++i)
+        for (uint j=0; j<2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0);
+    for (uint k=0; k<p.K; k+=32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint u=tid; u<256; u+=128) {
+            uint row = u/8, col = (u%8)*4, h = k+col;
+            float4 av=0, bv=0;
+            if (p.K%4 == 0 && h < p.K) {
+                if (m+row < p.M)
+                    av = float4(*reinterpret_cast<device const packed_bfloat4 *>(x+(m+row)*p.K+h));
+                if (n+row < p.N)
+                    bv = ming_matrix_weight<Bits>(ming_weight4<Bits>(w, scales, offsets, (n+row)*p.K+h), p);
+            } else if (Bits == 16) {
+                auto weights = reinterpret_cast<device const bfloat *>(w);
+                for (uint i=0; i<4 && h+i<p.K; ++i) {
+                    if (m+row < p.M) av[i] = float(x[(m+row)*p.K+h+i]);
+                    if (n+row < p.N) bv[i] = float(weights[(n+row)*p.K+h+i]);
+                }
+            }
+            *reinterpret_cast<threadgroup float4 *>(a+u*4) = av;
+            *reinterpret_cast<threadgroup float4 *>(b+u*4) = bv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint h=0; h<32; h+=8) {
+            simdgroup_float8x8 lhs[2], rhs[2];
+            for (uint i=0; i<2; ++i) {
+                simdgroup_load(lhs[i], a+(r+i*8)*32+h, 32);
+                simdgroup_load(rhs[i], b+(c+i*8)*32+h, 32, ulong2(0), true);
+            }
+            for (uint i=0; i<2; ++i)
+                for (uint j=0; j<2; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], lhs[i], rhs[j], acc[i][j]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=0; i<2; ++i)
+        for (uint j=0; j<2; ++j)
+            simdgroup_store(acc[i][j], a+(r+i*8)*32+c+j*8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=sg; i<32 && m+i<p.M; i+=4) {
+        if (n+lane < p.N)
+            y[(m+i)*p.N+n+lane] = ming_linear_result(a[i*32+lane], bias, n+lane, p.hasBias);
+    }
+}
+
+// Short DiT sequences have too few output tiles to fill the GPU.
+// Split the reduction four ways and share each unpacked tile across up to 24 rows.
+template<uint Bits, uint Blocks, bool Round>
+inline void ming_small_impl(device const bfloat *x, device const uchar *w,
+                            device const bfloat *scales, device const bfloat *offsets,
+                            device const bfloat *bias, device bfloat *y,
+                            constant ming_linear_params &p, uint n, uint sg, uint lane,
+                            threadgroup float *scratch) {
+    simdgroup_float8x8 acc[Blocks];
+    for (uint i=0; i<Blocks; ++i) acc[i] = make_filled_simdgroup_matrix<float,8,8>(0);
+    // Apple SIMD matrix lane owns two consecutive columns in one 8x8 row.
+    const uint row = (lane/4 & 4) + (lane/2 & 3), col = (lane/4 & 2)*2 + (lane%2)*2;
+    threadgroup float *stage = scratch + sg*256;
+    for (uint k=sg*32; k<p.K; k+=128) {
+        uint base = (n+col)*p.K+k;
+        float2 scale, offset;
+        if (Bits == 8) {
+            // Each lane owns two output columns. Reuse both affine factors
+            // for all four 8x8 fragments of this 32-value slice.
+            uint g = base/64;
+            scale = float2(scales[g], scales[g+p.K/64]);
+            offset = float2(offsets[g], offsets[g+p.K/64]);
+        } else {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u=lane; u<64; u+=32)
+                *reinterpret_cast<threadgroup float4 *>(stage+u*4) =
+                    ming_matrix_weight<Bits>(ming_weight4<Bits>(w, scales, offsets, (n+u/8)*p.K+k+(u%8)*4), p);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (uint h=0; h<32; h+=8) {
+            simdgroup_float8x8 rhs;
+            if (Bits == 8) {
+                float2 q = float2(w[base+h+row], w[base+p.K+h+row]);
+                float2 weight = q*scale+offset;
+                if (Round) weight = float2(bfloat2(weight));
+                rhs.thread_elements()[0] = weight[0];
+                rhs.thread_elements()[1] = weight[1];
+            } else {
+                simdgroup_load(rhs, stage+h, 32, ulong2(0), true);
+            }
+            #pragma unroll
+            for (uint i=0; i<Blocks; ++i) {
+                auto v = x+min(row+i*8,p.M-1)*p.K+k+h+col;
+                simdgroup_float8x8 lhs;
+                float2 pair = float2(*reinterpret_cast<device const bfloat2 *>(v));
+                lhs.thread_elements()[0] = pair[0];
+                lhs.thread_elements()[1] = pair[1];
+                simdgroup_multiply_accumulate(acc[i], lhs, rhs, acc[i]);
+            }
+        }
+    }
+    // Only the staged path still has readers of scratch before the output stores.
+    if (Bits != 8) simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=0; i<Blocks; ++i)
+        simdgroup_store(acc[i], stage+i*64, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i=sg*32+lane; i<p.M*8; i+=128) {
+        float sum = (scratch[i]+scratch[i+256])+(scratch[i+512]+scratch[i+768]);
+        y[(i/8)*p.N+n+i%8] = ming_linear_result(sum, bias, n+i%8, p.hasBias);
+    }
+}
+
+template<uint Bits>
+inline void ming_short_mm(device const bfloat *x, device const uchar *w, device const bfloat *scales,
+                           device const bfloat *offsets, device const bfloat *bias, device bfloat *y,
+                           constant ming_linear_params &p, uint group, uint sg, uint lane,
+                           threadgroup float *scratch) {
+    #define MING_SMALL_CALL(B,R) ming_small_impl<Bits,B,R>(x,w,scales,offsets,bias,y,p,group*8,sg,lane,scratch)
+    // Keep BF16 rounding out of the short Q8 loop without changing the 14..16-row crossover.
+    if (p.M<=8) MING_SMALL_CALL(1,false);
+    else if (p.M<=16) {
+        if (Bits == 8 && ming_round_weight(p)) MING_SMALL_CALL(2,true);
+        else MING_SMALL_CALL(2,false);
+    } else MING_SMALL_CALL(3,true);
+    #undef MING_SMALL_CALL
+}
+
+// All three projections read the same acoustic input. One launch uses the
+// original mapped matrices, including odd byte offsets in the Q8 checkpoint.
+kernel void ming_qkv(device const bfloat *x [[buffer(0)]],
+                      device const uchar *wq [[buffer(1)]], device const bfloat *sq [[buffer(2)]],
+                      device const bfloat *zq [[buffer(3)]], device const bfloat *bq [[buffer(4)]],
+                      device bfloat *q [[buffer(5)]],
+                      device const uchar *wk [[buffer(6)]], device const bfloat *sk [[buffer(7)]],
+                      device const bfloat *zk [[buffer(8)]], device const bfloat *bk [[buffer(9)]],
+                      device bfloat *k [[buffer(10)]],
+                      device const uchar *wv [[buffer(11)]], device const bfloat *sv [[buffer(12)]],
+                      device const bfloat *zv [[buffer(13)]], device const bfloat *bv [[buffer(14)]],
+                      device bfloat *v [[buffer(15)]],
+                      constant ming_linear_params &p [[buffer(16)]],
+                      uint2 tile [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4*256];
+    uint i = tile.y;
+    ming_short_mm<8>(x, (i==0 ? wq : i==1 ? wk : wv) + p.shift,
+                     i==0 ? sq : i==1 ? sk : sv, i==0 ? zq : i==1 ? zk : zv,
+                     i==0 ? bq : i==1 ? bk : bv, i==0 ? q : i==1 ? k : v,
+                     p,tile.x,sg,lane,scratch);
+}
+
+// 2..24 rows, N divisible by 8 and K divisible by 32.
+template<uint Bits>
+kernel void ming_small(MING_LINEAR_ARGS) {
+    w += p.shift;
+    threadgroup float scratch[4*256];
+    ming_short_mm<Bits>(x,w,scales,offsets,bias,y,p,tile.x,sg,lane,scratch);
+}
+
+#define MING_LINEAR_INSTANCE(NAME, BITS, FORMAT) \
+    template [[host_name(#NAME "_" #FORMAT)]] kernel void NAME<BITS>(MING_LINEAR_ARGS);
+MING_LINEAR_INSTANCE(ming_mv, 4, q4)
+MING_LINEAR_INSTANCE(ming_mv, 8, q8)
+MING_LINEAR_INSTANCE(ming_mv, 16, bf16)
+MING_LINEAR_INSTANCE(ming_mm, 4, q4)
+MING_LINEAR_INSTANCE(ming_mm, 8, q8)
+MING_LINEAR_INSTANCE(ming_mm, 16, bf16)
+MING_LINEAR_INSTANCE(ming_small, 4, q4)
+MING_LINEAR_INSTANCE(ming_small, 8, q8)
+MING_LINEAR_INSTANCE(ming_small, 16, bf16)
+#undef MING_LINEAR_INSTANCE
+#undef MING_LINEAR_ARGS

@@ -5,11 +5,9 @@ struct SetupSheet: View {
     @Environment(Studio.self) private var studio
     @State private var asr = "full"
     @State private var speech = "q8"
-    @State private var includeASR = true
-    @State private var includeSpeech = true
 
     private var choices: [ModelSpec] {
-        ModelSpec.all.filter { (includeASR && $0.id == asr) || (includeSpeech && $0.id == speech) }
+        ModelSpec.all.filter { studio.missingModels.contains($0.kind) && ($0.id == asr || $0.id == speech) }
     }
 
     private var estimatedDownload: Int64 {
@@ -18,9 +16,8 @@ struct SetupSheet: View {
         }
     }
 
-    private func option(_ kind: ToolKind, include: Binding<Bool>, selection: Binding<String>) -> some View {
+    private func option(_ kind: ToolKind, selection: Binding<String>) -> some View {
         HStack(spacing: 12) {
-            Toggle("", isOn: include).labelsHidden().toggleStyle(.checkbox).accessibilityLabel(kind.title)
             VStack(alignment: .leading, spacing: 4) {
                 Text(kind.title).font(.headline)
                 Text(kind.family).font(.callout).foregroundStyle(.secondary)
@@ -30,20 +27,19 @@ struct SetupSheet: View {
             Picker(kind.title, selection: selection) {
                 ForEach(list) { item in Text(item.name + "  ·  " + item.size).tag(item.id) }
             }.labelsHidden().fixedSize(horizontal: false, vertical: true).frame(width: 200, alignment: .trailing)
-                .disabled(!include.wrappedValue)
         }.padding(.horizontal, 17).padding(.vertical, 15)
     }
 
     var body: some View {
         VStack(spacing: 16) {
             WaveArt().frame(width: 246, height: 75).padding(.top, 3)
-            Text("准备本地语音模型").font(.system(size: 23, weight: .semibold))
-            Text("选择要使用的功能。模型只需下载一次，之后可离线使用。")
+            Text(studio.page.tool.map { "准备" + $0.title + "模型" } ?? "准备本地服务模型").font(.system(size: 23, weight: .semibold))
+            Text("只下载本次所需的模型。准备完成后即可离线使用。")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
             Panel {
-                option(.transcribe, include: $includeASR, selection: $asr)
-                Divider().padding(.leading, 44)
-                option(.speech, include: $includeSpeech, selection: $speech)
+                if studio.missingModels.contains(.transcribe) { option(.transcribe, selection: $asr) }
+                if studio.missingModels.count > 1 { Divider().padding(.leading, 18) }
+                if studio.missingModels.contains(.speech) { option(.speech, selection: $speech) }
             }.padding(.top, 5)
             HStack {
                 Text("下载源").foregroundStyle(.secondary)
@@ -52,7 +48,7 @@ struct SetupSheet: View {
                 Text("预计下载 " + Format.size(estimatedDownload) + "  ·  占用 " + Format.size(choices.reduce(0) { $0 + $1.bytes }))
                     .monospacedDigit().foregroundStyle(.secondary)
             }.font(.callout)
-            Text("优先校验并复用本机文件，缺失或校验失败的文件会重新下载。可随时在模型库更改选择。")
+            Text("优先校验并复用本机文件。其他版本可在模型库下载。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack {
@@ -64,10 +60,8 @@ struct SetupSheet: View {
         }.padding(30).frame(width: 510).interactiveDismissDisabled()
     }
     private func finish(_ install: Bool) {
-        UserDefaults.standard.set(true, forKey: "didSetup")
         studio.showingSetup = false
         if install {
-            studio.page = .models
             choices.forEach { studio.models.choose($0) }
             studio.models.begin(choices)
         }
@@ -277,7 +271,7 @@ struct ServicePage: View {
                     HStack {
                         Label("启动前需各准备一个转录和合成模型。", systemImage: "shippingbox")
                         Spacer()
-                        Button("打开模型库") { studio.page = .models }
+                        Button(library.current == nil ? "准备模型…" : "查看下载") { studio.prepareModels() }
                     }
                 } else if server.restartPending {
                     HStack {

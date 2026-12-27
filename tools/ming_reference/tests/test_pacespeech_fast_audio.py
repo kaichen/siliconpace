@@ -8,7 +8,7 @@ import mlx.core as mx
 import numpy as np
 from mlx_audio.tts.models.bailingmm.bailingmm import Decoder
 
-from apps.pacespeech.fast_audio import _istft, decode_batch
+from tools.ming_reference.fast_audio import _istft, decode_batch
 
 
 class TestFastAudio(unittest.TestCase):
@@ -117,7 +117,7 @@ class TestFastAudio(unittest.TestCase):
             [mx.random.normal((1, 1, 64), dtype=mx.bfloat16) for _ in range(n)]
             for n in (17, 1, 5)
         ]
-        with patch("apps.pacespeech.fast_audio._decode_padded") as padded:
+        with patch("tools.ming_reference.fast_audio._decode_padded") as padded:
             waves = decode_batch(model, rows)
             padded.assert_not_called()
         self.assertEqual(len(waves), len(rows))
