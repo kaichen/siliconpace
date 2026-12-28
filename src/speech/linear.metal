@@ -124,8 +124,82 @@ kernel void ming_mm(MING_LINEAR_ARGS) {
     }
 }
 
+// Direct register-fed 32x32 matrix tile: avoids threadgroup operand staging
+// and K-loop barriers on dynamic-caching GPUs.
+template<uint Bits>
+kernel void ming_mm_direct(MING_LINEAR_ARGS) {
+    w += p.shift;
+    const uint m = tile.y*32, n = tile.x*32;
+    const uint r = (sg/2)*16, c = (sg%2)*16;
+    const uint row = (lane/4 & 4) + (lane/2 & 3), col = (lane/4 & 2)*2 + (lane%2)*2;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i=0; i<2; ++i)
+        for (uint j=0; j<2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0);
+    const bool round = Bits != 16 && ming_round_weight(p);
+    const uint mr0 = min(m+r+row, p.M-1), mr1 = min(m+r+8+row, p.M-1);
+    const uint nc0 = min(n+c+col, p.N-1), nc0b = min(n+c+col+1, p.N-1);
+    const uint nc1 = min(n+c+8+col, p.N-1), nc1b = min(n+c+8+col+1, p.N-1);
+    for (uint k=0; k<p.K; k+=32) {
+        float2 s0, z0, s1, z1;
+        if constexpr (Bits != 16) {
+            uint g0 = (nc0*p.K+k)/64, g0b = (nc0b*p.K+k)/64;
+            uint g1 = (nc1*p.K+k)/64, g1b = (nc1b*p.K+k)/64;
+            s0 = float2(scales[g0], scales[g0b]); z0 = float2(offsets[g0], offsets[g0b]);
+            s1 = float2(scales[g1], scales[g1b]); z1 = float2(offsets[g1], offsets[g1b]);
+        }
+        #pragma unroll
+        for (uint h=0; h<32; h+=8) {
+            simdgroup_float8x8 lhs[2], rhs[2];
+            float2 a0 = float2(*reinterpret_cast<device const bfloat2 *>(x+mr0*p.K+k+h+col));
+            float2 a1 = float2(*reinterpret_cast<device const bfloat2 *>(x+mr1*p.K+k+h+col));
+            lhs[0].thread_elements()[0] = a0[0]; lhs[0].thread_elements()[1] = a0[1];
+            lhs[1].thread_elements()[0] = a1[0]; lhs[1].thread_elements()[1] = a1[1];
+            const uint kh = k+h+row;
+            if constexpr (Bits == 16) {
+                auto wb = reinterpret_cast<device const bfloat *>(w);
+                rhs[0].thread_elements()[0] = float(wb[nc0*p.K+kh]);
+                rhs[0].thread_elements()[1] = float(wb[nc0b*p.K+kh]);
+                rhs[1].thread_elements()[0] = float(wb[nc1*p.K+kh]);
+                rhs[1].thread_elements()[1] = float(wb[nc1b*p.K+kh]);
+            } else if constexpr (Bits == 8) {
+                float2 w0 = float2(w[nc0*p.K+kh], w[nc0b*p.K+kh]) * s0 + z0;
+                float2 w1 = float2(w[nc1*p.K+kh], w[nc1b*p.K+kh]) * s1 + z1;
+                if (round) { w0 = float2(bfloat2(w0)); w1 = float2(bfloat2(w1)); }
+                rhs[0].thread_elements()[0] = w0[0]; rhs[0].thread_elements()[1] = w0[1];
+                rhs[1].thread_elements()[0] = w1[0]; rhs[1].thread_elements()[1] = w1[1];
+            } else {
+                const uint sh = (kh & 1) * 4;
+                float2 q0 = float2((w[(nc0*p.K+kh)/2] >> sh) & 15, (w[(nc0b*p.K+kh)/2] >> sh) & 15);
+                float2 q1 = float2((w[(nc1*p.K+kh)/2] >> sh) & 15, (w[(nc1b*p.K+kh)/2] >> sh) & 15);
+                float2 w0 = q0 * s0 + z0, w1 = q1 * s1 + z1;
+                if (round) { w0 = float2(bfloat2(w0)); w1 = float2(bfloat2(w1)); }
+                rhs[0].thread_elements()[0] = w0[0]; rhs[0].thread_elements()[1] = w0[1];
+                rhs[1].thread_elements()[0] = w1[0]; rhs[1].thread_elements()[1] = w1[1];
+            }
+            #pragma unroll
+            for (uint i=0; i<2; ++i)
+                #pragma unroll
+                for (uint j=0; j<2; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], lhs[i], rhs[j], acc[i][j]);
+        }
+    }
+    #pragma unroll
+    for (uint i=0; i<2; ++i) {
+        const uint rr = m+r+i*8+row;
+        if (rr < p.M) {
+            #pragma unroll
+            for (uint j=0; j<2; ++j) {
+                const uint cc = n+c+j*8+col;
+                if (cc < p.N) y[rr*p.N+cc] = ming_linear_result(acc[i][j].thread_elements()[0], bias, cc, p.hasBias);
+                if (cc+1 < p.N) y[rr*p.N+cc+1] = ming_linear_result(acc[i][j].thread_elements()[1], bias, cc+1, p.hasBias);
+            }
+        }
+    }
+}
+
 // Short DiT sequences have too few output tiles to fill the GPU.
-// Split the reduction four ways and share each unpacked tile across up to 24 rows.
+// Split the reduction four ways and feed each lane's weight pair directly
+// from L1-cached device memory, eliminating K-loop staging and barriers.
 template<uint Bits, uint Blocks, bool Round>
 inline void ming_small_impl(device const bfloat *x, device const uchar *w,
                             device const bfloat *scales, device const bfloat *offsets,
@@ -140,30 +214,33 @@ inline void ming_small_impl(device const bfloat *x, device const uchar *w,
     for (uint k=sg*32; k<p.K; k+=128) {
         uint base = (n+col)*p.K+k;
         float2 scale, offset;
-        if (Bits == 8) {
+        if constexpr (Bits != 16) {
             // Each lane owns two output columns. Reuse both affine factors
             // for all four 8x8 fragments of this 32-value slice.
             uint g = base/64;
             scale = float2(scales[g], scales[g+p.K/64]);
             offset = float2(offsets[g], offsets[g+p.K/64]);
-        } else {
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint u=lane; u<64; u+=32)
-                *reinterpret_cast<threadgroup float4 *>(stage+u*4) =
-                    ming_matrix_weight<Bits>(ming_weight4<Bits>(w, scales, offsets, (n+u/8)*p.K+k+(u%8)*4), p);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         #pragma unroll
         for (uint h=0; h<32; h+=8) {
             simdgroup_float8x8 rhs;
-            if (Bits == 8) {
+            if constexpr (Bits == 16) {
+                auto wb = reinterpret_cast<device const bfloat *>(w);
+                rhs.thread_elements()[0] = float(wb[base+h+row]);
+                rhs.thread_elements()[1] = float(wb[base+p.K+h+row]);
+            } else if constexpr (Bits == 8) {
                 float2 q = float2(w[base+h+row], w[base+p.K+h+row]);
                 float2 weight = q*scale+offset;
                 if (Round) weight = float2(bfloat2(weight));
                 rhs.thread_elements()[0] = weight[0];
                 rhs.thread_elements()[1] = weight[1];
             } else {
-                simdgroup_load(rhs, stage+h, 32, ulong2(0), true);
+                const uint idx = h+row, sh = (idx & 1) * 4;
+                float2 q = float2((w[(base+idx)/2] >> sh) & 15, (w[(base+p.K+idx)/2] >> sh) & 15);
+                float2 weight = q*scale+offset;
+                if (Round) weight = float2(bfloat2(weight));
+                rhs.thread_elements()[0] = weight[0];
+                rhs.thread_elements()[1] = weight[1];
             }
             #pragma unroll
             for (uint i=0; i<Blocks; ++i) {
@@ -176,8 +253,6 @@ inline void ming_small_impl(device const bfloat *x, device const uchar *w,
             }
         }
     }
-    // Only the staged path still has readers of scratch before the output stores.
-    if (Bits != 8) simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i=0; i<Blocks; ++i)
         simdgroup_store(acc[i], stage+i*64, 8);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -193,10 +268,10 @@ inline void ming_short_mm(device const bfloat *x, device const uchar *w, device 
                            constant ming_linear_params &p, uint group, uint sg, uint lane,
                            threadgroup float *scratch) {
     #define MING_SMALL_CALL(B,R) ming_small_impl<Bits,B,R>(x,w,scales,offsets,bias,y,p,group*8,sg,lane,scratch)
-    // Keep BF16 rounding out of the short Q8 loop without changing the 14..16-row crossover.
+    // Keep BF16 rounding out of the short quantized loop without changing the 14..16-row crossover.
     if (p.M<=8) MING_SMALL_CALL(1,false);
     else if (p.M<=16) {
-        if (Bits == 8 && ming_round_weight(p)) MING_SMALL_CALL(2,true);
+        if (Bits != 16 && ming_round_weight(p)) MING_SMALL_CALL(2,true);
         else MING_SMALL_CALL(2,false);
     } else MING_SMALL_CALL(3,true);
     #undef MING_SMALL_CALL
@@ -241,6 +316,9 @@ MING_LINEAR_INSTANCE(ming_mv, 16, bf16)
 MING_LINEAR_INSTANCE(ming_mm, 4, q4)
 MING_LINEAR_INSTANCE(ming_mm, 8, q8)
 MING_LINEAR_INSTANCE(ming_mm, 16, bf16)
+MING_LINEAR_INSTANCE(ming_mm_direct, 4, q4)
+MING_LINEAR_INSTANCE(ming_mm_direct, 8, q8)
+MING_LINEAR_INSTANCE(ming_mm_direct, 16, bf16)
 MING_LINEAR_INSTANCE(ming_small, 4, q4)
 MING_LINEAR_INSTANCE(ming_small, 8, q8)
 MING_LINEAR_INSTANCE(ming_small, 16, bf16)

@@ -51,6 +51,7 @@ std::string_view down_variant() {
     "head_tile_max_" #F, "head_tile_mma_" #F, "head_tile_mma8_" #F
 constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemv","gemv_batch",
     "enc_m1_direct_f16","enc_rms_packed","enc_gate_packed_q8_0",
+    "dec_mma8_direct_q8_0",
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
     "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","cross_pack",
     "embed_rows","kv_append","lm_head_partial","argmax_advance","slot_init",
@@ -58,7 +59,7 @@ constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_
     "decode_cross_f16","decode_cross_fused_f16",
     "head_reduce_advance","head_finish","embed_slots","gather_prompt_tail","cross_scatter",
     "conv_glu_tile","flash_enc_tile","decode_down8_q8_0","decode_down2_q8_0","decode_down64_q8_0","scale_swiglu_rows","enc_pack_down_input",
-    "enc_qk_rms_rope","enc_conv9","enc_attn_160","enc_attn_mma_160","enc_attn_mma_packed_160","enc_attn_mma_padded_160","enc_attn_pack_160",
+    "enc_qk_rms_rope","enc_conv9","enc_attn_160","enc_attn_mma_160","enc_attn_mma_packed_160","enc_attn_mma_direct_160","enc_attn_mma_padded_160","enc_attn_pack_160",
     "enc_attn_96","enc_attn_96_half",
     "enc_rope_panel","enc_store_half","enc_copy_rows","enc_conv_panel",
     "cross_pack_kv_q8","cross_pack_kv_q4","dec_rope_page_f16","dec_rope_page_q8",
@@ -74,7 +75,26 @@ bool full_mma_attention(bool production) {
 }
 bool full_packed_attention(bool production) {
     static const auto route=experiment("FULL_ATTN");
-    return route=="packed" || (route.empty() && production);
+    return route=="packed" || route=="direct" || (route.empty() && production);
+}
+namespace {
+bool direct_flag(const char* specific,bool dynamic_caching) {
+    const auto v=experiment(specific);
+    if (v=="1" || v=="on") return true;
+    if (v=="0" || v=="off") return false;
+    const auto all=experiment("APPLE9_DIRECT");
+    if (all=="1" || all=="on") return true;
+    if (all=="0" || all=="off") return false;
+    return dynamic_caching;
+}
+}
+bool direct_attention_enabled(bool dynamic_caching) {
+    if (experiment("FULL_ATTN")=="direct") return true;
+    if (experiment("FULL_ATTN")=="packed") return false;
+    return direct_flag("DIRECT_ATTN",dynamic_caching);
+}
+bool direct_dec8_enabled() {
+    return direct_flag("DIRECT_DEC8",true);
 }
 uint32_t full_cross_splits(bool production) {
     static const auto value=experiment("FULL_CROSS_SPLIT");
@@ -90,7 +110,8 @@ bool full_paired_self(bool production) {
 }
 Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohere* model,uint32_t nano_slots,
                      bool diagnostic_logits,bool throughput,AnePacing* pacing)
-    : full_model_(model && model->d==1280 && model->head==160),pacing_(pacing) {
+    : full_model_(model && model->d==1280 && model->head==160),
+      dynamic_caching_(device.dynamic_caching()),pacing_(pacing) {
     if (full_model_) {
         const auto type=model->encoder.front().ff1.gate.tensor->type;
         full_production_=throughput && (type==WeightType::q8_0 || type==WeightType::q4_0 || type==WeightType::q3_k);
@@ -146,10 +167,16 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
             return full_decode_==FullDecodeRoute::split && active_types[size_t(WeightType::q8_0)];
         if (name=="enc_rms_packed" || name=="enc_gate_packed_q8_0")
             return full_model_ && active_types[size_t(WeightType::q8_0)];
+        if (name=="dec_mma8_direct_q8_0")
+            return active_types[size_t(WeightType::q8_0)] && (nano_slots || full_decode_!=FullDecodeRoute::control);
         if (name=="enc_attn_mma_padded_160") return false;
         if (name=="enc_attn_mma_160") return full_model_ && full_mma_attention(full_production_);
-        if (name=="enc_attn_mma_packed_160" || name=="enc_attn_pack_160")
+        if (name=="enc_attn_pack_160")
             return full_model_ && full_packed_attention(full_production_);
+        if (name=="enc_attn_mma_direct_160")
+            return full_model_ && full_packed_attention(full_production_) && direct_attention_enabled(dynamic_caching_);
+        if (name=="enc_attn_mma_packed_160")
+            return full_model_ && full_packed_attention(full_production_) && !direct_attention_enabled(dynamic_caching_);
         if (name=="decode_cross_partial_exact") return full_model_ && full_cross_exact();
         if (name=="decode_cross_partial") return full_model_ && !full_cross_exact() && full_cross_splits(full_production_)>1;
         if (name=="decode_cross_merge")
@@ -367,7 +394,8 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
             const auto grid=MTLSizeMake((out+63)/64,1,1);
             cmd.groups(first,{x,w,b,residual,y,b},grid,64,&p,sizeof(p));
             p.rows=rows-16;
-            auto tail=projection_name("dec_mma8_",type);
+            auto tail=(type==WeightType::q8_0 && direct_dec8_enabled())
+                ? std::string("dec_mma8_direct_q8_0") : projection_name("dec_mma8_",type);
             const size_t offset=size_t(16)*out*4,tail_bytes=size_t(rows-16)*out*4;
             auto add=(flags&2) ? residual.sub(offset,tail_bytes) : residual;
             cmd.groups(tail,{x.sub(size_t(16)*in*4,size_t(rows-16)*in*4),w,b,add,y.sub(offset,tail_bytes)},
@@ -375,7 +403,9 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
             return;
         }
         const uint32_t tile=rows<=8 ? 8 : 16;
-        specialized=projection_name(tile==8 ? "dec_mma8_" : "dec_mma_",type);
+        specialized=(tile==8 && type==WeightType::q8_0 && direct_dec8_enabled())
+            ? std::string("dec_mma8_direct_q8_0")
+            : projection_name(tile==8 ? "dec_mma8_" : "dec_mma_",type);
         const auto grid=MTLSizeMake((out+63)/64,(rows+tile-1)/tile,1);
         if (tile==8) cmd.groups(specialized,{x,w,b,residual,y},grid,128,&p,sizeof(p));
         else cmd.groups(specialized,{x,w,b,residual,y,b},grid,64,&p,sizeof(p));

@@ -140,7 +140,8 @@ double Encoder::run_batch(Arena& arena,std::span<const Input> inputs,Buffer x,si
             const auto scales=arena.floats(tiles);
             cmd.groups("enc_attn_pack_160",{q,k,v,operands,scales,seqs,attn_table},
                        MTLSizeMake(attn_refs.size(),m_.h,3),128,&p,sizeof(p));
-            cmd.groups("enc_attn_mma_packed_160",{operands,scales,h,seqs,attn_table},
+            cmd.groups(direct_attention_enabled(pipes_.dynamic_caching()) ? "enc_attn_mma_direct_160" : "enc_attn_mma_packed_160",
+                       {operands,scales,h,seqs,attn_table},
                        MTLSizeMake(attn_refs.size(),m_.h,1),128,&p,sizeof(p));
             arena.rewind(work);
         } else cmd.groups(mma_attention ? "enc_attn_mma_160" : m_.head==160 ? "enc_attn_160" : "enc_attn_96",

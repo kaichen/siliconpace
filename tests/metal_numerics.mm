@@ -503,14 +503,17 @@ void full_mma_attention_boundaries(const Device& device,const Pipelines& pipes) 
         cmd.finish();
         const auto* actual=static_cast<const float*>(out.contents());
         auto packed=device.shared(tiles.size()*3*16*width*2),scales=device.shared(tiles.size()*3*4);
-        auto packed_out=device.shared(out.bytes);
+        auto packed_out=device.shared(out.bytes),direct_out=device.shared(out.bytes);
         Commands packed_cmd(device,pipes);
         packed_cmd.groups("enc_attn_pack_160",{qgpu,kgpu,vgpu,packed,scales,seq,tile},
                           MTLSizeMake(tiles.size(),1,3),128,&p,sizeof(p));
         packed_cmd.groups("enc_attn_mma_packed_160",{packed,scales,packed_out,seq,tile},
                           MTLSizeMake(tiles.size(),1,1),128,&p,sizeof(p));
+        packed_cmd.groups("enc_attn_mma_direct_160",{packed,scales,direct_out,seq,tile},
+                          MTLSizeMake(tiles.size(),1,1),128,&p,sizeof(p));
         packed_cmd.finish();
         CHECK(std::equal(actual,actual+q.size(),static_cast<const float*>(packed_out.contents())));
+        CHECK(std::equal(actual,actual+q.size(),static_cast<const float*>(direct_out.contents())));
         for (const auto range:ranges) {
             std::vector<double> scores(range.length);
             for (uint32_t i=0;i<range.length;++i) {

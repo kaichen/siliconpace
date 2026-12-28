@@ -3,8 +3,10 @@
 #include "speech_shaders.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <unistd.h>
 
 namespace ming {
@@ -141,10 +143,19 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
         if (!p) throw std::runtime_error(describe(error));
         return p;
     };
+    dynamicCaching = [device supportsFamily:MTLGPUFamilyApple9];
+    auto flag = [&](const char *name, bool fallback) {
+        const char *v = std::getenv(name);
+        if (v && (std::string_view(v) == "1" || std::string_view(v) == "on")) return true;
+        if (v && (std::string_view(v) == "0" || std::string_view(v) == "off")) return false;
+        return fallback;
+    };
+    directMM = flag("PACESPEECH_DIRECT_MM", flag("PACESPEECH_DIRECT", dynamicCaching));
     for (int i = 0; i < 3; ++i) {
         NSString *fmt = @[@"q4", @"q8", @"bf16"][i];
         mv[i] = pipeline([@"ming_mv_" stringByAppendingString:fmt]);
         mm[i] = pipeline([@"ming_mm_" stringByAppendingString:fmt]);
+        if (directMM) mmDirect[i] = pipeline([@"ming_mm_direct_" stringByAppendingString:fmt]);
         small[i] = pipeline([@"ming_small_" stringByAppendingString:fmt]);
     }
     qkv = pipeline(@"ming_qkv");
@@ -192,7 +203,10 @@ void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 row
     bool thin = !vec && rows <= 24 && op.out % 8 == 0 && op.in % 32 == 0;
     u32 shift = op.weight.offset % 4;
     auto aligned = Buffer{op.weight.object, op.weight.offset - shift};
-    activate(vec ? mv[f] : thin ? small[f] : mm[f], {
+    Pipeline p = vec ? mv[f]
+               : thin ? small[f]
+                      : (directMM && op.in % 32 == 0 ? mmDirect[f] : mm[f]);
+    activate(p, {
         x, aligned, op.scale.object ? op.scale : zero, op.offset.object ? op.offset : zero,
         op.bias.object ? op.bias : zero, out});
     arg(6, std::array<u32,5>{rows, op.out, op.in, u32(op.bias.object != nil), shift});

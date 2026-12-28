@@ -56,9 +56,10 @@ struct Metal {
     id<MTLCommandQueue> queue;
     id<MTLCommandBuffer> commands;
     id<MTLComputeCommandEncoder> encoder;
-    Pipeline mv[3], mm[3], small[3];
+    Pipeline mv[3], mm[3], mmDirect[3], small[3];
     Pipeline norm, qkv, swiglu, gelu, silu, rope, causal, decode, acoustic, condition, euler, cls, upsample;
     Buffer zero;
+    bool dynamicCaching = false, directMM = false;
     double seconds = 0;
     Metal();
     Buffer make(size_t elements) const;

@@ -18,6 +18,7 @@ public:
     bool full_model() const {return full_model_;}
     bool full_production() const {return full_production_;}
     bool default_q8_decode() const {return default_q8_decode_;}
+    bool dynamic_caching() const {return dynamic_caching_;}
     FullDecodeRoute full_decode() const {return full_decode_;}
     // Share compiled Metal objects, never a previous request's controller.
     Pipelines for_request(AnePacing& pacing) const {
@@ -31,7 +32,7 @@ private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
     unsigned hits_=0;
     bool full_model_=false;
-    bool full_production_=false,default_q8_decode_=false;
+    bool full_production_=false,default_q8_decode_=false,dynamic_caching_=false;
     FullDecodeRoute full_decode_=FullDecodeRoute::control;
     AnePacing* pacing_;
 };
@@ -48,6 +49,7 @@ public:
     bool adaptive() const {return pipes_.adaptive();}
     bool full_model() const {return pipes_.full_model();}
     bool default_q8_decode() const {return pipes_.default_q8_decode();}
+    bool dynamic_caching() const {return pipes_.dynamic_caching();}
     FullDecodeRoute full_decode() const {return pipes_.full_decode();}
 private:
     void begin();
@@ -70,6 +72,8 @@ private:
 std::string projection_name(std::string_view prefix,WeightType type);
 bool full_mma_attention(bool production);
 bool full_packed_attention(bool production);
+bool direct_attention_enabled(bool dynamic_caching);
+bool direct_dec8_enabled();
 uint32_t full_cross_splits(bool production);
 bool full_cross_exact();
 bool full_paired_self(bool production);

@@ -15,6 +15,7 @@ public:
     Device();
     Buffer shared(size_t bytes) const;
     std::string name() const;
+    bool dynamic_caching() const;
     __strong id<MTLDevice> gpu;
     __strong id<MTLCommandQueue> queue;
 };

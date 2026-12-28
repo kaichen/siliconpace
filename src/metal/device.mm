@@ -20,6 +20,7 @@ Buffer Device::shared(size_t bytes) const {
     return {buffer,0,bytes};
 }
 std::string Device::name() const { return gpu.name.UTF8String; }
+bool Device::dynamic_caching() const { return [gpu supportsFamily:MTLGPUFamilyApple9]; }
 
 Weights::Weights(const Device& device,const Gguf& file) : sentinel_(device.shared(256)) {
     const auto map=file.mapping();
