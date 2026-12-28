@@ -10,6 +10,22 @@
 
 在「模型库」点击「使用」切换版本。在模型的「…」菜单中可以查看来源、导入、校验、定位或移到废纸篓。转录选择匹配的 GGUF 文件，合成选择包含 `config.json`、`model.safetensors` 和分词器文件的 [PaceSpeech Q8 或 Q4 文件夹](https://huggingface.co/k41ch3n/Ming-3.0-tts-0.5B-MLX-PaceSpeech)。导入会创建独立副本。校验失败的版本会停用，可点「修复」或重新导入。任务或服务使用中的模型不可移除。
 
+## 音视频格式
+
+转录读取第一条音轨。系统解码器按内容识别文件，上传和本地导入使用同一套采样与声道混合规则。多声道音频保留中置对白，忽略已标记的低频效果声道。
+
+| 文件或容器 | 音轨 |
+| --- | --- |
+| WAV、AIFF、AIF、AIFC、CAF | PCM，含常用浮点或整数采样 |
+| MP3、AAC、M4A、M4B、FLAC、AMR | MPEG 音频、ADTS、AAC、ALAC、FLAC、AMR |
+| Ogg、Opus | Opus、Vorbis、FLAC |
+| MP4、M4V、MOV、MPEG、MPG、TS | 系统支持的本地音轨，如 AAC 和 MPEG Layer II |
+| WebM、MKV | Opus、Vorbis、AAC、MP3、FLAC、常见 PCM |
+| AVI | PCM、MP3、常见 AAC |
+| WMA、ASF | WMA Standard v1 / v2，单声道或立体声 |
+
+文件扩展名不能确定内部编码。预览由 AVFoundation 提供，某些文件可以转录但无法直接预览。受保护的媒体、外部播放列表和不支持的音轨会返回错误。
+
 ## 工作台
 
 - **音频转录**。将一个或多个音视频文件拖到窗口，或在访达中选「打开方式 → SiliconPace」。选择语言和转录风格再开始。完成后可以拷贝全文、按时间分段回听、导出 TXT，或把结果送到语音合成。批量转录按顺序执行。取消保留已经完成的项目。
@@ -46,7 +62,7 @@
 
 ## 构建和验证
 
-准备 arm64 Mac、Xcode（Swift 6.2+）、CMake 3.22+、Python 3.10+ 和带 `fd:` 协议的 Homebrew 或静态 FFmpeg。在仓库根目录执行以下命令。
+准备 arm64 Mac、Xcode、CMake 3.22+、Python 3.10+ 和 Rust 1.95+（含 Cargo）。在仓库根目录执行以下命令。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -54,7 +70,7 @@ cmake --build build --target siliconpace_mac --parallel 4
 open build/SiliconPace.app
 ```
 
-打包工具内置 Swift 服务、两个 C++ / Metal 引擎、FFmpeg 和带 SHA-256 的模型清单。模型单独下载，应用无需 Python、MLX 或 Node.js 运行时。首次构建需要网络获取 SwiftPM 依赖。可将应用拖到「应用程序」。仅更改界面时，运行 `python3 -B apps/macos/Tools/build.py build --quick` 复用已打包的 FFmpeg。
+应用内置 Swift 服务、两个 C++ / Metal 引擎和带 SHA-256 的模型清单。模型单独下载。首次构建需要网络获取 SwiftPM、Cargo 锁定的依赖及校验过的 LAME 源码。构建只静态链接 MP3 编码器。用户无需自行安装语言运行时或媒体工具。可将应用拖到「应用程序」。仅更改界面时，运行 `python3 -B apps/macos/Tools/build.py build --quick` 复用应用图标并刷新引擎。
 
 独立的 QA 应用使用另一个 bundle ID。在已登录的图形会话中运行以下命令，测试结果和应用自身的截图会写入隔离目录。默认测试会安装 Nano Q8 和 Ming 混合 Q4。只看界面时可将循环改为仅执行 `layout`。
 
@@ -74,5 +90,5 @@ done
 
 - 这是本机构建的 ad-hoc 签名应用，未做 Developer ID 公证。Swift 界面以 macOS 15 为起点。打包工具会读取所有内置二进制的部署版本，取最高值写入 `LSMinimumSystemVersion`。权重与编译后的 Core ML 包单独存储。
 - Full 模型的长音频可用 ANE。首次从 GGUF 自动构建 Core ML 缓存需要 `uv` 和 Xcode，首次准备依赖可能需要网络。准备过程中转录走 GPU。服务只在启动时复用已就绪的包。缓存详见 [ANE 说明](ANE_ADAPTIVE.md)。
-- 实验性 Full Q4_0 和 Q3_K_S 默认折叠，长录音可能丢字。可预览的媒体格式取决于 AVFoundation，可转录的格式还包括 FFmpeg 可解码的文件。
+- 实验性 Full Q4_0 和 Q3_K_S 默认折叠，长录音可能丢字。
 - 未生成的文稿只在当前会话保留。退出前请先生成或另存文字。局域网服务使用明文 HTTP，仅在可信网络中开启。

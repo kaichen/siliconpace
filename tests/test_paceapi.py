@@ -65,7 +65,8 @@ class PaceAPI(unittest.TestCase):
         shutil.copy(ROOT / "apps/paceapi/index.html", self.root / "apps/paceapi")
         shutil.copy(ROOT / "build/paceapi", self.root / "build")
         self.args = ["--key-file", str(self.key)]
-        self.env = dict(os.environ, TMPDIR=str(self.root), HOME=str(self.root))
+        self.env = dict(os.environ, TMPDIR=str(self.root), HOME=str(self.root),
+                        PACE_TEST_READER=str(ROOT / "build/pacetranscribe"))
 
     def start(self, *args):
         with socket.socket() as sock:
@@ -276,6 +277,76 @@ class PaceAPI(unittest.TestCase):
         self.hear(wav(1000, rate=1000))
         job = self.jobs()[-1]
         self.assertEqual((job["ane"], job["enc_batch"], job["dec_batch"]), (False, 8, 24))
+
+    def test_container_probe_and_local_only(self):
+        self.start()
+        # Upload metadata intentionally says "escape.wav". Decode the media
+        # from bytes and select its first audio track, even behind video.
+        def riff(tag, body):
+            return tag + struct.pack("<I", len(body)) + body + b"\0" * (len(body) % 2)
+
+        pcm = wav()
+        audio = riff(b"LIST", b"strl" + riff(b"strh", b"auds" + bytes(52)) + riff(b"strf", pcm[20:36]))
+        other = riff(b"LIST", b"strl" + riff(b"strh", b"vids" + bytes(52)))
+        tracks = riff(b"LIST", b"hdrl" + other + audio)
+        media = riff(b"LIST", b"movi" + riff(b"00dc", b"video") + riff(b"01wb", pcm[44:]))
+        avi = riff(b"RIFF", b"AVI " + tracks + media)
+        headers, _ = self.hear(avi)
+        self.assertEqual(headers["X-Audio-Seconds"], "1.000")
+        self.assertEqual(Path(self.jobs()[-1]["input"]).name, "input.wav")
+        (self.root / "local.wav").write_bytes(pcm)
+        url = (self.root / "local.wav").as_uri()
+        for bad in (avi[:-15], b"\x1a\x45\xdf\xa3" + bytes(56), b"\x30\x26\xb2\x75" + bytes(80),
+                    f"#EXTM3U\n#EXTINF:1,\n{url}\n#EXT-X-ENDLIST\n".encode(),
+                    f"ffconcat version 1.0\nfile '{url}'\n".encode()):
+            with self.subTest(prefix=bad[:12]):
+                self.hear(bad, status=400)
+        self.assertEqual(len(self.jobs()), 1)
+
+    def test_webm_partial_last_opus_block(self):
+        self.start()
+
+        def element(tag, data):
+            return bytes.fromhex(tag) + struct.pack(">H", 0x4000 + len(data)) + data
+
+        # Two 20 ms Opus silence packets. Only 7 ms of the last one belong
+        # to the recording. The upload has no usable extension or MIME hint.
+        header = element("1a45dfa3", element("4282", b"webm") + element("4287", b"\x04") + element("4285", b"\x02"))
+        info = element("1549a966", element("2ad7b1", b"\x0f\x42\x40") +
+                       element("4d80", b"test") + element("5741", b"test"))
+        opus = b"OpusHead" + struct.pack("<BBHIhB", 1, 1, 0, 48000, 0, 0)
+        audio = element("e1", element("b5", struct.pack(">d", 48000)) + element("9f", b"\x01"))
+        track = (element("d7", b"\x01") + element("73c5", b"\x01") + element("83", b"\x02") +
+                 element("86", b"A_OPUS") + element("63a2", opus) + audio)
+        tracks = element("1654ae6b", element("ae", track))
+        silence = b"\xf8\xff\xfe"
+        first = element("a3", b"\x81\x00\x00\x80" + silence)
+        last = element("a0", element("a1", b"\x81\x00\x14\x00" + silence) + element("9b", b"\x07"))
+        cluster = element("1f43b675", element("e7", b"\x00") + first + last)
+        headers, _ = self.hear(header + element("18538067", info + tracks + cluster))
+        self.assertEqual(headers["X-Audio-Seconds"], "0.027")
+
+    def test_stream_granules_and_short_flac(self):
+        self.start()
+        # 96,877 frames at half speed land within one resampled sample of
+        # an Opus page boundary. A 441-frame clip is below a default FLAC block.
+        for fmt, frames, speed, stream in [
+            ("flac", 441, 1, False), ("opus", 96877, 0.5, True),
+            ("opus", 96877, 0.5, False), ("pcm", 44100, 4, True),
+            ("wav", 44100, 0.25, False), ("pcm", 454, 0.25, True)
+        ]:
+            with self.subTest(fmt=fmt, frames=frames, speed=speed, stream=stream):
+                _, body = self.say(input=f"frames={frames}", response_format=fmt, speed=speed, stream=stream)
+                seconds = frames / 44100 / speed
+                if fmt == "pcm":
+                    self.assertAlmostEqual(len(body) / 48000, seconds, delta=1 / 24000)
+                    self.assertGreater(max(memoryview(body).cast("h")), 1000)
+                else:
+                    h, _ = self.hear(body)
+                    self.assertAlmostEqual(float(h["X-Audio-Seconds"]), seconds, delta=0.001)
+                    if fmt == "opus":
+                        self.assertEqual(body.count(b"OpusHead"), 1)
+                        self.assertTrue(body[body.rindex(b"OggS") + 5] & 4)
 
     def test_live_pcm_and_overload(self):
         self.start()

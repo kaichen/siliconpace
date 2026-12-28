@@ -3,7 +3,6 @@ import json
 import hashlib
 import re
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,18 +69,17 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
     assert "".join(json.loads(line)["text"] for line in spans.read_text().splitlines()).encode()+b"\n" == transcript
     subprocess.run([sys.executable, str(root / "scripts/eval_wer_cer.py"), "--segments",
                     str(spans), "--wav", str(clip)], check=True)
-    if shutil.which("ffmpeg"):
-        flac = Path(path) / "input.flac"
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip), str(flac)], check=True)
-        denied = subprocess.run([str(binary), "transcribe", "--model", str(model), "--pcm-only",
-                                 "--input", str(flac), "--output-dir", str(Path(path) / "denied")],
-                                text=True, capture_output=True)
-        assert denied.returncode != 0 and "PCM16 WAV" in denied.stderr
-        converted = Path(path) / "converted"
-        subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(flac),
-                        "-l", "zh", "--output-dir", str(converted)], check=True)
-        manifest = json.loads((converted / "run.json").read_text())
-        original = json.loads((dirs[0] / "run.json").read_text())
-        assert manifest["ffmpeg_used"] and manifest["ffmpeg_version"].startswith("ffmpeg version")
-        assert manifest["pcm_sha256"] == original["pcm_sha256"]
-        assert (converted / "transcript.txt").read_bytes() == transcript
+    flac = Path(path) / "input.flac"
+    subprocess.run(["/usr/bin/afconvert", "-f", "flac", "-d", "flac", str(clip), str(flac)], check=True)
+    denied = subprocess.run([str(binary), "transcribe", "--model", str(model), "--pcm-only",
+                             "--input", str(flac), "--output-dir", str(Path(path) / "denied")],
+                            text=True, capture_output=True)
+    assert denied.returncode != 0 and "PCM16 WAV" in denied.stderr
+    converted = Path(path) / "converted"
+    subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(flac),
+                    "-l", "zh", "--output-dir", str(converted)], check=True)
+    manifest = json.loads((converted / "run.json").read_text())
+    original = json.loads((dirs[0] / "run.json").read_text())
+    assert manifest["audio_decoder"] == "AudioToolbox" and not manifest["ffmpeg_used"]
+    assert manifest["pcm_sha256"] == original["pcm_sha256"]
+    assert (converted / "transcript.txt").read_bytes() == transcript

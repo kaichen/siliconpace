@@ -3,17 +3,18 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string_view>
 
 namespace flash {
 class PcmReader {
 public:
-    explicit PcmReader(const std::filesystem::path& input,bool pcm_only=false);
+    explicit PcmReader(const std::filesystem::path& input,bool pcm_only=false,uint32_t max_seconds=UINT32_MAX);
     ~PcmReader();
     size_t read(std::span<int16_t> output);
-    bool uses_ffmpeg() const;
-    std::string ffmpeg_version() const;
+    std::string_view decoder() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+int decode_upload(const std::filesystem::path& input);
 }

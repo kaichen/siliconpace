@@ -1,0 +1,25 @@
+[package]
+name = "pacecontainers"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+matroska-demuxer = "=0.8.3"
+oxideav-wma = "=0.0.7"
+ogg = { version = "0.9", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+overflow-checks = true
+strip = "debuginfo"
+
+# Keep container glue small and optimize the transform that runs per WMA block.
+[profile.release.package.oxideav-wma]
+opt-level = 3

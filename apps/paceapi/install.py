@@ -4,7 +4,6 @@
 import os
 from pathlib import Path
 import plistlib
-import shutil
 import subprocess
 import sys
 
@@ -17,11 +16,8 @@ def main():
     plist = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     logs = Path.home() / "Library" / "Logs" / "SiliconPace"
     server = ROOT / "build" / "paceapi"
-    ffmpeg = shutil.which("ffmpeg")
     if not os.access(server, os.X_OK):
         sys.exit("Build the server first with cmake --build build --target paceapi.")
-    if not ffmpeg:
-        sys.exit("Install FFmpeg with fd input support before enabling the service.")
     args = [str(server), *sys.argv[1:]]
     if any(flag.split("=")[0] == "--direct" for flag in sys.argv[1:]):
         sys.exit("Direct mode is not a login service.")
@@ -35,7 +31,7 @@ def main():
         "Label": LABEL,
         "ProgramArguments": args,
         "WorkingDirectory": str(ROOT),
-        "EnvironmentVariables": {"PATH": f"{Path(ffmpeg).parent}:/usr/bin:/bin:/usr/sbin:/sbin"},
+        "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
         # Inference runs synchronously on behalf of a waiting LAN client.
         "ProcessType": "Interactive",
         "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10,

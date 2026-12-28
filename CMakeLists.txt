@@ -47,6 +47,19 @@ set_target_properties(siliconpace_pace PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(siliconpace_pace PUBLIC include)
 target_link_libraries(siliconpace_pace PRIVATE ${FOUNDATION} ${APPKIT})
 
+# Non-system containers are unpacked inside the isolated reader. No network,
+# external players, or video decoders are needed at runtime.
+set(CONTAINERS "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/containers")
+set(TRACK_LIB "${CMAKE_CURRENT_BINARY_DIR}/containers/release/libpacecontainers.a")
+add_custom_command(OUTPUT "${TRACK_LIB}"
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS cargo build --locked --release
+            --manifest-path "${CONTAINERS}/Cargo.toml"
+            --target-dir "${CMAKE_CURRENT_BINARY_DIR}/containers"
+    DEPENDS "${CONTAINERS}/Cargo.toml" "${CONTAINERS}/Cargo.lock"
+            "${CONTAINERS}/src/lib.rs" "${CONTAINERS}/src/matroska.rs"
+            "${CONTAINERS}/src/avi.rs" "${CONTAINERS}/src/wma.rs" VERBATIM)
+add_custom_target(pacecontainers DEPENDS "${TRACK_LIB}")
+
 add_library(siliconpace_core STATIC
     $<TARGET_OBJECTS:pace_objects>
     src/model/gguf.cpp src/model/cohere.cpp src/model/tokenizer.cpp
@@ -59,8 +72,12 @@ target_include_directories(siliconpace_core PUBLIC src include PRIVATE "${CMAKE_
 target_compile_options(siliconpace_core PUBLIC $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
     PRIVATE -Wall -Wextra -ffp-contract=off $<$<CONFIG:Release>:-O3>)
 target_link_libraries(siliconpace_core PUBLIC ${FOUNDATION} ${APPKIT} ${METAL} ${ACCELERATE} ${COREML})
+add_dependencies(siliconpace_core pacecontainers)
+target_link_libraries(siliconpace_core PUBLIC "${TRACK_LIB}" "-framework AudioToolbox"
+    "-framework AVFoundation" "-framework CoreMedia" "-framework Security")
 add_executable(pacetranscribe apps/pacetranscribe/main.cpp)
 target_link_libraries(pacetranscribe PRIVATE siliconpace_core)
+target_link_options(pacetranscribe PRIVATE -Wl,-dead_strip)
 
 # Compile the Ming kernels with Metal on the target GPU. Only these dedicated
 # kernels ship with the executable, no prebuilt general-purpose shader library.
@@ -82,12 +99,36 @@ target_compile_options(pacespeech PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-ar
 target_link_libraries(pacespeech PRIVATE ${FOUNDATION} ${APPKIT} ${METAL} ${ACCELERATE})
 target_link_options(pacespeech PRIVATE -Wl,-dead_strip)
 
+# AudioToolbox decodes MP3. Build just LAME's encoder from pinned source.
+include(ExternalProject)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+set(MP3_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/mp3")
+ExternalProject_Add(pace_mp3
+    EXCLUDE_FROM_ALL TRUE
+    URL "https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz"
+    URL_HASH SHA256=3df5124d5ad3a98312ffd7ba6a9b36230e4f8a3e66d3ce0f425e336c32d216eb
+    PREFIX "${MP3_PREFIX}"
+    BUILD_IN_SOURCE TRUE
+    CONFIGURE_COMMAND "${CMAKE_COMMAND}" -E env ac_cv_prog_cc_c23=no CC=/usr/bin/clang
+        "CFLAGS=-Os -std=gnu17 -arch arm64 -mmacosx-version-min=15.0 -Wno-implicit-function-declaration"
+        <SOURCE_DIR>/configure --disable-decoder --disable-frontend --disable-shared --enable-static
+        --disable-dependency-tracking "--prefix=${MP3_PREFIX}"
+    BUILD_COMMAND /usr/bin/make -j4 -C libmp3lame
+    INSTALL_COMMAND "${CMAKE_COMMAND}" -E make_directory <INSTALL_DIR>/lib <INSTALL_DIR>/include/lame
+        COMMAND "${CMAKE_COMMAND}" -E copy <SOURCE_DIR>/libmp3lame/.libs/libmp3lame.a <INSTALL_DIR>/lib/
+        COMMAND "${CMAKE_COMMAND}" -E copy <SOURCE_DIR>/include/lame.h <INSTALL_DIR>/include/lame/
+        COMMAND "${CMAKE_COMMAND}" -E copy <SOURCE_DIR>/COPYING <SOURCE_DIR>/LICENSE <INSTALL_DIR>/
+    BUILD_BYPRODUCTS "${MP3_PREFIX}/lib/libmp3lame.a"
+    LOG_CONFIGURE TRUE LOG_BUILD TRUE LOG_OUTPUT_ON_FAILURE TRUE)
+
 # Build the server only when requested. SwiftPM locks the HTTP parser and
 # transport dependencies, and writes all build products under the CMake tree.
 set(PACEAPI_SCRATCH "${CMAKE_CURRENT_BINARY_DIR}/paceapi-swift")
 add_custom_target(paceapi
-    DEPENDS pacetranscribe pacespeech
-    COMMAND xcrun swift build --package-path "${CMAKE_CURRENT_SOURCE_DIR}/apps/paceapi"
+    DEPENDS pacetranscribe pacespeech pace_mp3
+    COMMAND "${CMAKE_COMMAND}" -E env "LAME_ROOT=${MP3_PREFIX}" xcrun swift build --package-path "${CMAKE_CURRENT_SOURCE_DIR}/apps/paceapi"
             --scratch-path "${PACEAPI_SCRATCH}" --only-use-versions-from-resolved-file
             -c release -Xswiftc -Osize --product paceapi
     COMMAND "${CMAKE_COMMAND}" -E copy "${PACEAPI_SCRATCH}/release/paceapi" paceapi.staged
@@ -100,7 +141,8 @@ add_custom_target(paceapi
 # Native app packaging is opt-in. Runtime dependencies and models stay out of Git.
 add_custom_target(siliconpace_mac
     DEPENDS paceapi
-    COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/apps/macos/Tools/build.py"
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS "$<TARGET_FILE:Python3::Interpreter>" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/apps/macos/Tools/build.py"
             "${CMAKE_CURRENT_BINARY_DIR}"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     USES_TERMINAL VERBATIM)

@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "audio/pcm.hpp"
 #include "ane/encoder.hpp"
 #include <charconv>
 #include <iostream>
@@ -18,7 +19,7 @@ void usage(std::ostream& out) {
        <<"  --max-new-tokens N  --align none  --ane|--no-ane|--ane-encoder-only  --ane-model-dir DIR  --ane-inflight 1|2\n"
        <<"  --ane-adaptive  Full Q8_0/Q4_0/Q3_K throughput, online ANE/Metal scheduling (10 encoder, 64 decoder, 2 ANE requests)\n"
        <<"  Missing Full encoders build in the background with uv and Xcode. --ane-encoder-only waits.\n"
-       <<"  --segments|--no-segments  --pcm-only (16 kHz mono PCM16 WAV, never spawn FFmpeg)\n"
+       <<"  --segments|--no-segments  --pcm-only (accept only 16 kHz mono PCM16 WAV)\n"
        <<"  --shader-cache DIR  --verify-hash  --bench  --bench-families  --materialize-logits\n";
 }
 uint32_t number(std::string_view text,std::string_view name,uint32_t min,uint32_t max) {
@@ -31,6 +32,8 @@ uint32_t number(std::string_view text,std::string_view name,uint32_t min,uint32_
 }
 int main(int argc,char** argv) {
     try {
+        if (argc==3 && std::string_view(argv[1])=="--decode-pcm")
+            return flash::decode_upload(argv[2]);
         // The cache worker specializes the compiled model with the same client
         // and path as transcription, before publishing the manifest.
         if (argc==3 && std::string_view(argv[1])=="--preload-ane") {

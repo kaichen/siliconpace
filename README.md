@@ -11,7 +11,7 @@ SiliconPace 在 Apple Silicon Mac 上本地处理语音。可在原生 Mac 应�
 
 ## SiliconPace for Mac
 
-Mac 应用内置两套原生推理引擎、Swift HTTP 服务和 FFmpeg，模型按需下载。构建需要 Apple Silicon Mac、Xcode（Swift 6.2+）、CMake 3.22+、Python 3.10+ 和支持 `fd:` 的 FFmpeg。首次构建时 SwiftPM 会获取锁定的依赖。
+Mac 应用内置两套原生推理引擎和 Swift HTTP 服务，模型按需下载。AVFoundation 和 AudioToolbox 负责音视频处理，运行时无需安装外部转码工具。构建需要 Apple Silicon Mac、Xcode、CMake 3.22+、Python 3.10+ 和 Rust 1.95+（含 Cargo）。首次构建会获取锁定的 Swift、容器解析及 MP3 编码依赖。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -27,7 +27,7 @@ open build/SiliconPace.app
 
 ### 构建
 
-准备 arm64 macOS、Xcode 工具链、CMake 3.22 或更高版本和 Python 3。首次获取源码可用 `gh repo clone kaichen/siliconpace`。以下命令均在仓库根目录执行。
+准备 arm64 macOS、Xcode 工具链、CMake 3.22+、Python 3.10+ 和 Rust 1.95+。首次获取源码可用 `gh repo clone kaichen/siliconpace`。以下命令均在仓库根目录执行。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -37,7 +37,7 @@ build/pacetranscribe --help
 
 ### 转录一份录音
 
-准备兼容的 GGUF 权重和音频，将示例路径替换为本地文件。程序直接读取 16 kHz 单声道、16 位 PCM WAV。其他格式需要 PATH 中提供 FFmpeg。加 `--pcm-only` 可拒绝需要 FFmpeg 转换的输入。每次转录使用新的输出目录。
+准备兼容的 GGUF 权重和音频，将示例路径替换为本地文件。程序直接读取 16 kHz 单声道、16 位 PCM WAV。其他[支持的音视频文件](docs/MACOS.md#音视频格式)在本机解码，取第一条音轨并混成单声道。加 `--pcm-only` 仅接受可直读的 WAV。每次转录使用新的输出目录。
 
 ```sh
 build/pacetranscribe transcribe \
@@ -103,7 +103,7 @@ build/pacespeech synthesize --text '早上好，今天的阳光很好，我们�
 
 浏览器可以合成、试听、下载语音，也可以上传录音获取文本。服务提供 OpenAI 风格的 `/v1/audio/speech`、`/v1/audio/transcriptions` 和 `/v1/models`。两个引擎常驻。PaceTranscribe 根据录音长度选择解码批次和编码设备。合成默认返回完整文件，也可用 `stream: true` 接收连续的 PCM、MP3 或 Ogg/Opus 音频。
 
-准备好上面的 Full Q8_0 与 Ming Q8 权重，并安装支持 `fd:` 输入的 FFmpeg。以下命令构建 Swift 服务和两个原生引擎。
+准备好上面的 Full Q8_0 与 Ming Q8 权重。以下命令构建 Swift 服务和两个原生引擎。
 
 ```sh
 cmake --build build --target paceapi --parallel 4

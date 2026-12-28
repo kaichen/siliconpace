@@ -891,7 +891,6 @@ void run_transcription(const RunConfig& c,Session* resident) {
             }
         }
         if (!index) throw std::runtime_error("input contains no PCM samples");
-        const auto ffmpeg_version=pcm.ffmpeg_version();
         auto t=Clock::now();
         out.finish_text(c.language);
         export_ms+=milliseconds(t);
@@ -909,8 +908,8 @@ void run_transcription(const RunConfig& c,Session* resident) {
         for (size_t i=0;i<c.arguments.size();++i) json<<(i?",":"")<<json_string(c.arguments[i]);
         json<<"],\n  \"input\":"<<json_string(c.input.string())<<",\"source_url\":"<<json_string(c.source)
             <<",\"pcm_samples\":"<<samples<<",\"pcm_sha256\":"<<json_string(pcm_digest.finish())
-            <<",\"ffmpeg_used\":"<<(pcm.uses_ffmpeg()?"true":"false")
-            <<",\"ffmpeg_version\":"<<json_string(ffmpeg_version)
+            <<",\"audio_decoder\":"<<json_string(std::string(pcm.decoder()))
+            <<",\"ffmpeg_used\":false,\"ffmpeg_version\":\"\""
             <<",\n  \"model\":"<<json_string(c.model.string())<<",\"model_name\":"<<json_string(model_name)
             <<",\"model_sha256\":"<<json_string(model_hash.value)<<",\"model_bytes\":"<<model.gguf.mapping()->size()
             <<",\"projection_layout\":{\"fused_qkv_groups\":"<<fused_qkv<<",\"total_qkv_groups\":"<<qkv_groups

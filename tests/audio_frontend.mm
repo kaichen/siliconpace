@@ -49,7 +49,7 @@ int main() {
     CHECK(chunk_length(quiet_last,560000,80000)==480000);
     PcmReader readback(audio);
     std::vector<int16_t> all(1920000);
-    CHECK(readback.read(all)==all.size() && !readback.uses_ffmpeg());
+    CHECK(readback.read(all)==all.size() && readback.decoder()=="pcm16");
     std::vector<float> as_float(all.size());
     std::ranges::transform(all,as_float.begin(),[](int16_t s){return s*0x1p-15f;});
     const auto spans=pinned::chunks(as_float.data(),as_float.size(),16000,35,5);

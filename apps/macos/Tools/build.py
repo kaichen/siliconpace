@@ -2,7 +2,6 @@
 """Build a local, relocatable, ad-hoc signed SiliconPace.app from the CMake targets."""
 
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import argparse
 import json
 import plistlib
@@ -31,49 +30,24 @@ def copy(source, target):
     target.chmod(source.stat().st_mode | 0o200)
 
 
-def package_ffmpeg(tools):
-    """Relocate Homebrew FFmpeg's non-system dylibs beside the executable."""
-    seen = {}
-
-    def install(source):
-        real = source.resolve(strict=True)
-        name = source.name
-        if name in seen:
-            if seen[name] != real:
-                raise ValueError(f"Conflicting FFmpeg library {name}")
-            return
-        seen[name] = real
-        dest = tools / name
-        copy(real, dest)
-        dest.chmod(0o755)
-        changes = []
-        if name != "ffmpeg":
-            changes += ["-id", "@loader_path/" + name]
-        for line in output("otool", "-L", real).splitlines()[1:]:
-            path = line.strip().split(" (compatibility")[0]
-            if path.startswith(("/System/", "/usr/lib/")):
-                continue
-            if not path.startswith("/"):
-                raise ValueError(f"Use a Homebrew or static FFmpeg build, found {path}")
-            dep = Path(path)
-            if dep.resolve() == real:
-                continue
-            install(dep)
-            changes += ["-change", path, "@loader_path/" + dep.name]
-        if changes:
-            run("install_name_tool", *changes, dest)
-            run("codesign", "-fs", "-", dest)
-        for parent in real.parents:
-            if (parent / "INSTALL_RECEIPT.json").exists():
-                for pattern in ["LICENSE*", "COPYING*"]:
-                    for license_file in parent.glob(pattern):
-                        if license_file.is_file():
-                            copy(license_file, tools.parent / "Licenses" / parent.parent.name / license_file.name)
-                break
-
-    install(Path(shutil.which("ffmpeg")))
-    if "fd" not in output(tools / "ffmpeg", "-hide_banner", "-protocols").split():
-        raise RuntimeError("PaceAPI requires FFmpeg with the fd input protocol.")
+def package_audio_licenses(engine, build):
+    licenses = engine / "Licenses"
+    for name in ("COPYING", "LICENSE"):
+        copy(build / "mp3" / name, licenses / "LAME" / name)
+    # The decoder is built with a locked set of crates. Preserve each license,
+    # including the extra Unicode terms, without vendoring the source tree.
+    manifest = ROOT / "src/audio/containers/Cargo.toml"
+    metadata = json.loads(output("cargo", "metadata", "--locked", "--offline",
+                                 "--format-version", "1", "--manifest-path", manifest))
+    for crate in metadata["packages"]:
+        if not crate["source"]:
+            continue
+        source = Path(crate["manifest_path"]).parent
+        dest = licenses / (crate["name"] + "-" + crate["version"])
+        name = "LICENSE-MIT" if (source / "LICENSE-MIT").exists() else "LICENSE"
+        copy(source / name, dest / name)
+        if (source / "LICENSE-UNICODE").exists():
+            copy(source / "LICENSE-UNICODE", dest / "LICENSE-UNICODE")
 
 
 def package_api(engine, build):
@@ -94,6 +68,7 @@ def package_api(engine, build):
 
 def include_project(engine, build):
     package_api(engine, build)
+    package_audio_licenses(engine, build)
     for name in ENGINES:
         copy(build / name, engine / "build" / name)
     crisp_license = ROOT / "third_party/CrispASR/LICENSE"
@@ -107,9 +82,8 @@ def include_project(engine, build):
 
 
 def minimum_system(engine):
-    # Honor the deployment targets of all bundled engines and FFmpeg.
+    # Honor the deployment targets of all bundled engines.
     binaries = [engine / "build" / name for name in ENGINES]
-    binaries += [engine / "tools/ffmpeg", *engine.rglob("*.dylib")]
     commands = output("otool", "-arch", "arm64", "-l", *binaries)
     versions = re.findall(r"^\s*minos\s+(\d+(?:\.\d+)*)", commands, re.MULTILINE)
     for path in re.findall(r"cmd LC_(?:LOAD|LOAD_WEAK|REEXPORT)_DYLIB\s+cmdsize \d+\s+name (/.+?) \(offset", commands):
@@ -133,27 +107,18 @@ def build_app(build, testing, quick):
     target = contents / "MacOS/SiliconPace"
     for name in ENGINES:
         run("lipo", "-verify_arch", "arm64", build / name)
-    if not quick:
-        with TemporaryDirectory(dir=build) as tmp:
-            runtime = Path(tmp) / "Engine"
-            package_ffmpeg(runtime / "tools")
-            if engine.exists():
-                shutil.rmtree(engine)
-            resources.mkdir(parents=True, exist_ok=True)
-            runtime.rename(engine)
-    elif (not (engine / "build/pacespeech").is_file()
-          or not (engine / "tools/ffmpeg").is_file()
-          or any(p.name != "paceapi" for p in (engine / "apps").iterdir())
-          or any(p.name != "ffmpeg" and p.suffix != ".dylib" for p in (engine / "tools").iterdir())
-          or any(p.name not in ENGINES for p in (engine / "build").iterdir())):
-        raise RuntimeError("Run a full macOS build before --quick")
+    # Stage the complete runtime even on a UI rebuild. Old tools and libraries
+    # must never survive an in-place upgrade of the build directory.
+    if engine.exists():
+        shutil.rmtree(engine)
+    resources.mkdir(parents=True, exist_ok=True)
     include_project(engine, build)
     target.parent.mkdir(parents=True, exist_ok=True)
     info = dict(CFBundleExecutable="SiliconPace", CFBundleName="SiliconPace",
                 CFBundleDisplayName="SiliconPace", CFBundlePackageType="APPL",
                 CFBundleIdentifier="com.siliconpace.mac" + (".qa" if testing else ""),
                 CFBundleIconFile="AppIcon", CFBundleDevelopmentRegion="zh_CN",
-                CFBundleShortVersionString="0.1.1", CFBundleVersion="2",
+                CFBundleShortVersionString="0.1.2", CFBundleVersion="3",
                 LSMinimumSystemVersion=minimum_system(engine), NSHighResolutionCapable=True,
                 NSPrincipalClass="NSApplication", LSApplicationCategoryType="public.app-category.productivity",
                 NSLocalNetworkUsageDescription="让同一局域网中的设备访问你主动开启的语音服务。",
@@ -162,8 +127,9 @@ def build_app(build, testing, quick):
                     LSHandlerRank="Alternate", LSItemContentTypes=[
                         "public.audio", "public.movie", "public.plain-text", "public.rtf", "net.daringfireball.markdown"])])
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    run("xcrun", "swift", MAC / "Tools/Icon.swift", build / "AppIcon.iconset")
-    run("iconutil", "-c", "icns", build / "AppIcon.iconset", "-o", resources / "AppIcon.icns")
+    if not quick or not (resources / "AppIcon.icns").is_file():
+        run("xcrun", "swift", MAC / "Tools/Icon.swift", build / "AppIcon.iconset")
+        run("iconutil", "-c", "icns", build / "AppIcon.iconset", "-o", resources / "AppIcon.icns")
     compile_swift(target, testing)
     run("codesign", "--force", "--sign", "-", app)
     run("codesign", "--verify", "--strict", app)
@@ -174,6 +140,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--test", action="store_true", help="Build a separate QA app with in-process checks")
-    parser.add_argument("--quick", action="store_true", help="Reuse a previously packaged runtime")
+    parser.add_argument("--quick", action="store_true", help="Reuse a previously generated application icon")
     args = parser.parse_args()
     build_app(args.build.resolve(), args.test, args.quick)

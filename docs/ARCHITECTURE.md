@@ -16,6 +16,14 @@ CPU 将实数输入的首级 FFT 蝶形与取样合并，保持后续运算顺�
 
 PaceSpeech 只读映射 BF16、Q8 或混合 Q4 的 safetensors。未按字对齐的量化矩阵通过字节偏移读取，单独对齐必要的 BF16 字段。每段拥有独立的 KV 区间、噪声序列和停止条件。AudioVAE 按真实长度拼接帧，张量索引将注意力与插值限制在各自片段内。CPU 用 Accelerate 完成逆变换和重叠相加。常驻 Worker 复用权重、Metal 管线与时间嵌入。
 
+## 本地媒体处理
+
+[PaceTranscribe 音频入口](../src/audio/pcm.mm)直接读取 16 kHz 单声道 PCM16 WAV。AudioToolbox 从可定位的文件描述符读取其他音频，AVFoundation 处理需要媒体轨道解析的本地影片。Swift 服务让独立的解码进程处理压缩上传，服务取消请求时会终止该进程。常驻模型只读取规范化的 PCM。
+
+[容器适配模块](../src/audio/containers)静态链接进 PaceTranscribe。它从 WebM、Matroska、AVI 提取音轨，把压缩数据交回系统解码器，并使用 [oxideav-wma](https://github.com/OxideAV/oxideav-wma) 解码 WMA Standard。中间音轨存放在创建后立即解除文件名关联的临时文件中，关闭时释放。
+
+[PaceAPI 编码器](../apps/paceapi/Sources/SpeechEncoder.swift)直接消费 Ming 输出的 44.1 kHz PCM。变速使用 AVAudioEngine 离线渲染。AudioToolbox 负责重采样、AAC、FLAC 和 Opus。Swift 在 Ogg 末页记录有效采样数。MP3 使用仅启用编码的 [LAME](https://lame.sourceforge.io/)，构建时校验源码 SHA-256。每个请求独占编码状态，慢客户端通过同步写入向合成 Worker 传递背压。
+
 ## 共享采样
 
 [pace.h](../include/siliconpace/pace.h) 定义 C ABI。[实现](../src/pace/pace.mm) 编译一次，直接链接进两个原生引擎，也可生成 `libsiliconpace_pace.dylib` 供 [ctypes](../tools/ming_reference/pace.py) 调用。

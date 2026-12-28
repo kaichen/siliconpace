@@ -1,8 +1,8 @@
 import Foundation
 import Darwin
 
-// Register before launch. FFmpeg can exit before its stdout reaches EOF on
-// the drain queue. Cross-thread waitUntilExit can then park in a CFRunLoop.
+// Install termination handling before launch. A short-lived child can exit
+// before another thread enters waitUntilExit and parks in a CFRunLoop.
 func launchChild(_ process: Process) throws -> DispatchSemaphore {
     let finished = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in finished.signal() }

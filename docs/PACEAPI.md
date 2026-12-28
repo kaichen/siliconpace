@@ -6,7 +6,7 @@ PaceAPI 用 Swift 和 SwiftNIO 在 Apple Silicon Mac 上提供 HTTP/1.1 服务�
 
 使用 [SiliconPace for Mac](MACOS.md) 时，可在「本地服务」选择监听地址和端口，启动后拷贝地址和密钥。应用有独立的模型目录与密钥。以下命令适用于单独运行的服务。
 
-准备支持 `fd:` 输入协议的 FFmpeg、CMake 3.22+、Xcode（Swift 6.2+）和构建用 Python 3.10+。按 [PaceTranscribe 说明](../README.md#pacetranscribe) 将 Full Q8_0 权重放到 `models/cohere-transcribe-2-q8_0.gguf`。在仓库根目录执行以下命令。
+准备 CMake 3.22+、Xcode、Python 3.10+ 和 Rust 1.95+（含 Cargo）。按 [PaceTranscribe 说明](../README.md#pacetranscribe) 将 Full Q8_0 权重放到 `models/cohere-transcribe-2-q8_0.gguf`。在仓库根目录执行以下命令。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -18,7 +18,7 @@ build/paceapi
 
 命令行可通过 `--asr-model <GGUF 文件>`、`--speech-model <Ming 模型目录>` 和 `--speech-precision q8|q4` 指定已下载的权重。默认使用 Full Q8_0 和 Ming Q8。
 
-命令行首用时用 `prepare` 获取 [Ming Q8 包](PACESPEECH.md#首次准备)。已有匹配的本地量化缓存和原件时可跳过。`--check` 检查网页、可执行文件、FFmpeg 协议、分词器及权重布局，并读取或创建 `~/.config/siliconpace/api.key`（权限 `0600`）。可用 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不会将密钥写入浏览器存储。
+命令行首用时用 `prepare` 获取 [Ming Q8 包](PACESPEECH.md#首次准备)。已有匹配的本地量化缓存和原件时可跳过。`--check` 检查网页、可执行文件、分词器及权重布局，并读取或创建 `~/.config/siliconpace/api.key`（权限 `0600`）。可用 `--key-file` 指定其他私有文件。打开 [语音工作台](http://127.0.0.1:8765/) 后，在右上角粘贴密钥。网页不会将密钥写入浏览器存储。
 
 默认只监听 `127.0.0.1:8765`。使用 `--host` 指定服务机的内网 IPv4，使用 `--port` 修改端口。网页和 `GET /health` 无需认证。所有 `/v1` 请求都需要 `Authorization: Bearer <API_KEY>`。服务使用 HTTP，只应在可信网络中使用。不要将端口映射到公网。
 
@@ -72,13 +72,14 @@ auth_header | curl -fsS -H @- "$BASE/audio/transcriptions" \
 
 ### 边合成边播放
 
-以下示例使用上面的 `auth_header` 和 `BASE`。安装了 `ffplay` 的客户端可以直接播放 24 kHz 单声道 PCM。
+以下示例使用上面的 `auth_header` 和 `BASE`。将分块返回的 MP3 保存为单个文件，随后用 macOS 自带的播放器检查。
 
 ```sh
 auth_header | curl -fsS -N -H @- "$BASE/audio/speech" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"pacespeech","input":"雨停了。我们一起去公园走走吧。","stream":true,"response_format":"pcm"}' \
-  | ffplay -nodisp -autoexit -loglevel error -f s16le -ar 24000 -ch_layout mono -i pipe:0
+  -d '{"model":"pacespeech","input":"雨停了。我们一起去公园走走吧。","stream":true,"response_format":"mp3"}' \
+  -o speech.mp3
+afplay speech.mp3
 ```
 
 客户端应逐块读取响应。HTTP 分块边界与句子、编码帧和采样点均无固定对应关系。MP3 和 Ogg/Opus 各使用一个连续编码器，整条响应交给同一个解码器。服务在首句完成前即可发送语音前缀。`Server-Timing` 中的 `first_audio` 从开始推理记到服务写出首批编码数据，排队、网络传输、前导静音和播放器缓冲另计。
@@ -170,7 +171,7 @@ openclaw gateway call tts.convert --params '{"text":"你好，今天下午三点
 
 - 文件上限为 256 MiB，解码后最长 2 小时。支持常用 WAV、MP3、M4A、FLAC、Ogg/Opus 等。可选 `language`，默认 `auto`。模型使用贪心解码，不支持非空 `prompt` 或非零 `temperature`。
 - 默认 `response_format=json` 返回 `{"text":"…"}`。`text` 返回纯文本。`verbose_json` 增加 `task`、`language`、`duration` 和 `segments`。时间以秒计，表示模型切段边界。`language` 回显请求语言，`auto` 不代表已识别的语言代码。
-- 16 kHz 单声道 PCM16 WAV 通过格式、数据长度和时长检查后可以直读。其他输入经 FFmpeg 通过只允许 `fd:` 的描述符解码。服务端始终以 `--pcm-only` 启动转录 Worker，无法识别的输入直接报错。
+- 16 kHz 单声道 PCM16 WAV 通过格式、数据长度和时长检查后可以直读。其余[音视频输入](MACOS.md#音视频格式)交给独立的本地解码进程。它按文件内容识别格式，仅打开本次上传，禁止外部媒体引用。常驻转录 Worker 始终以 `--pcm-only` 启动。损坏或不支持的输入返回 `400`，超限返回 `413`。
 - `Server-Timing` 中的 `upload`、`decode_audio`、`queue` 和 `infer` 分别给出服务收到请求后读取上传、音频预处理、排队与推理的毫秒数。`startup`、`ane_load`、`ane`、`wait` 分别表示请求初始化、Core ML 加载、ANE 服务跨度和退让等待，可能相互重叠。`X-SiliconPace-ANE-Chunks` 表示实际交给 Core ML 的片段数。`X-SiliconPace-ANE-Reused: 1` 表示复用了常驻编码器。
 
 错误体使用 `{"error":{"message":"…","type":"…","code":400}}`。流式合成开始后如果发生错误，服务中断响应，客户端应丢弃未完成的文件。转录接收完整音频文件，暂不支持实时字幕或词级时间戳。

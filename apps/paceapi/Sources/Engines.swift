@@ -36,7 +36,7 @@ func schedule(_ seconds: Double, ane: Bool, pace: String = "balanced",
 }
 
 final class Engines {
-    let ffmpeg: URL
+    let decoder: URL
     private let tts: JSONWorker
     private let asr: JSONWorker
     private let pace: String
@@ -46,12 +46,12 @@ final class Engines {
     private let checkSpeech: () -> Process
 
     init(root: URL, asrModel: URL, speechModel: URL, precision: String, pace: String,
-         batchSize: String, aneDir: URL?, ffmpeg: URL) {
-        self.ffmpeg = ffmpeg
+         batchSize: String, aneDir: URL?) {
         self.pace = pace
         ane = aneDir != nil
         let speech = root.appendingPathComponent("build/pacespeech")
         let transcribe = root.appendingPathComponent("build/pacetranscribe")
+        decoder = transcribe
         required = [speech, transcribe, asrModel] + (aneDir.map {
             [$0.appendingPathComponent("encoder-m3500.mlmodelc"), $0.appendingPathComponent("encoder-m3500.json")]
         } ?? [])

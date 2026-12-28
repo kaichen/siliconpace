@@ -43,6 +43,9 @@ def synthesize(job, out):
     if text == "timeout":
         time.sleep(15)
     blocks = [struct.pack("<h", sample) * 22050 for sample in (8000, -8000)]
+    if text.startswith("frames="):
+        frames = int(text.split("=")[1])
+        blocks = [struct.pack("<h", 8000) * min(4096, frames - i) for i in range(0, frames, 4096)]
     if job["stream"]:
         for index, block in enumerate(blocks):
             emit("audio", id=job["id"], sample_rate=44100, pcm=base64.b64encode(block).decode())
@@ -53,9 +56,12 @@ def synthesize(job, out):
         with wave.open(str(out / "speech.wav"), "wb") as audio:
             audio.setparams((1, 2, 44100, 0, "NONE", ""))
             audio.writeframes(b"".join(blocks))
-    emit("complete", id=job["id"], audio_s=1)
+    emit("complete", id=job["id"], audio_s=sum(map(len, blocks)) / 88200)
 
 
+# Decode through the very same isolated binary as the installed service.
+if sys.argv[1] == "--decode-pcm":
+    os.execv(os.environ["PACE_TEST_READER"], ["pacetranscribe", *sys.argv[1:]])
 if "--pcm-only" in sys.argv:
     worker = transcribe
 else:

@@ -23,7 +23,7 @@ import Observation
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "HF_TOKEN")
         env.removeValue(forKey: "HUGGING_FACE_HUB_TOKEN")
-        let paths = [Locations.engine.appendingPathComponent("tools").path, "/usr/bin", "/bin",
+        let paths = ["/usr/bin", "/bin",
                      "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin",
                      Locations.home.appendingPathComponent(".local/bin").path,
                      Locations.home.appendingPathComponent(".local/share/mise/shims").path]

@@ -71,15 +71,9 @@ struct Options {
         root = executable.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
         func path(_ key: String) -> URL? { options[key].map { URL(fileURLWithPath: $0).standardizedFileURL } }
         key = path("key-file") ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".config/siliconpace/api.key")
-        var tools = [root.appendingPathComponent("tools")]
-        tools += (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
-            .map { URL(fileURLWithPath: String($0)) }
-        guard let ffmpeg = tools.map({ $0.appendingPathComponent("ffmpeg") }).first(where: { fm.isExecutableFile(atPath: $0.path) }) else {
-            throw APIError(500, "FFmpeg is required.")
-        }
         engines = Engines(root: root, asrModel: path("asr-model") ?? root.appendingPathComponent("models/cohere-transcribe-2-q8_0.gguf"),
                           speechModel: path("speech-model") ?? root.appendingPathComponent("models/ming-3.0-tts-0.5b"),
-                          precision: precision, pace: pace, batchSize: batch, aneDir: path("ane-model-dir"), ffmpeg: ffmpeg)
+                          precision: precision, pace: pace, batchSize: batch, aneDir: path("ane-model-dir"))
     }
 
     func validateServer() throws -> String {
@@ -88,18 +82,6 @@ struct Options {
             throw APIError(500, "Missing \(page.path)")
         }
         try engines.check(preflight: check)
-        let check = Process()
-        let pipe = Pipe()
-        check.executableURL = engines.ffmpeg
-        check.arguments = ["-hide_banner", "-protocols"]
-        check.standardOutput = pipe
-        check.standardInput = FileHandle.nullDevice
-        let finished = try launchChild(check)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        finished.wait()
-        guard check.terminationStatus == 0, String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace).contains("fd") else {
-            throw APIError(500, "FFmpeg needs the fd input protocol.")
-        }
         return try apiKey(at: key)
     }
 }
