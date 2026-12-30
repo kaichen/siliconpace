@@ -63,6 +63,15 @@ target_include_directories(speech_numerics PRIVATE ../src/speech)
 target_link_libraries(speech_numerics PRIVATE ${ACCELERATE})
 add_test(NAME speech_numerics COMMAND speech_numerics)
 
+add_executable(speech_metal_numerics speech_metal_numerics.mm
+    ../src/speech/metal.mm ../src/model/gguf.cpp)
+target_include_directories(speech_metal_numerics PRIVATE
+    ../src ../src/speech "${CMAKE_BINARY_DIR}/generated")
+target_compile_options(speech_metal_numerics PRIVATE -fobjc-arc -Wall -Wextra)
+target_link_libraries(speech_metal_numerics PRIVATE ${FOUNDATION} ${METAL})
+add_test(NAME speech_metal_numerics COMMAND speech_metal_numerics)
+set_tests_properties(speech_metal_numerics PROPERTIES RUN_SERIAL TRUE)
+
 add_test(NAME pacespeech_fetch COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_ming_tts.py")
 # The native speech CLI and worker run offline. Missing local weights skip
 # this integration check without installing dependencies or fetching anything.

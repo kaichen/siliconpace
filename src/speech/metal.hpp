@@ -65,7 +65,7 @@ struct Metal {
     Buffer make(size_t elements) const;
     void begin();
     void finish();
-    void linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows) const;
+    void linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows, bool gelu = false) const;
     void acousticQKV(const Linear &q, const Linear &k, const Linear &v, const Buffer &input,
                      const Buffer &outQ, const Buffer &outK, const Buffer &outV, u32 rows) const;
     void activate(Pipeline p, std::initializer_list<Buffer> buffers) const {

@@ -197,7 +197,7 @@ void Metal::finish() {
     if (error) throw std::runtime_error(describe(error));
 }
 
-void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows) const {
+void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows, bool gelu) const {
     unsigned f = op.bits == 4 ? 0 : op.bits == 8 ? 1 : 2;
     bool vec = op.out < 8 || rows == 1 || (rows <= 4 && op.bits != 8);
     bool thin = !vec && rows <= 24 && op.out % 8 == 0 && op.in % 32 == 0;
@@ -209,7 +209,8 @@ void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 row
     activate(p, {
         x, aligned, op.scale.object ? op.scale : zero, op.offset.object ? op.offset : zero,
         op.bias.object ? op.bias : zero, out});
-    arg(6, std::array<u32,5>{rows, op.out, op.in, u32(op.bias.object != nil), shift});
+    u32 flags = u32(op.bias.object != nil) | (gelu ? 2u : 0u);
+    arg(6, std::array<u32,5>{rows, op.out, op.in, flags, shift});
     auto groups = vec ? MTLSizeMake(op.out, rows, 1)
                 : thin ? MTLSizeMake(op.out / 8, 1, 1)
                        : MTLSizeMake((op.out + 31) / 32, (rows + 31) / 32, 1);

@@ -2,7 +2,7 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-struct ming_linear_params { uint M, N, K, hasBias, shift; };
+struct ming_linear_params { uint M, N, K, flags, shift; };
 
 #define MING_LINEAR_ARGS \
     device const bfloat *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
@@ -11,9 +11,16 @@ struct ming_linear_params { uint M, N, K, hasBias, shift; };
     constant ming_linear_params &p [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]], \
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 
-inline bfloat ming_linear_result(float v, device const bfloat *bias, uint n, uint hasBias) {
+inline bfloat ming_gelu_bf(bfloat xb) {
+    float v = float(xb);
+    float t = clamp(v, -10.0f, 10.0f);
+    return bfloat(0.5f * v * (1.0f + tanh(0.79788456f * (t + 0.044715f * t * t * t))));
+}
+
+inline bfloat ming_linear_result(float v, device const bfloat *bias, uint n, uint flags) {
     bfloat rounded = bfloat(v);
-    return hasBias ? bfloat(float(rounded) + float(bias[n])) : rounded;
+    bfloat out = (flags & 1) ? bfloat(float(rounded) + float(bias[n])) : rounded;
+    return (flags & 2) ? ming_gelu_bf(out) : out;
 }
 
 // MLX packs consecutive values from the least significant bits of a uint32.
@@ -66,7 +73,7 @@ kernel void ming_mv(MING_LINEAR_ARGS) {
     if (!lane) partial[sg] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!sg && !lane)
-        y[tile.y*p.N+n] = ming_linear_result((partial[0]+partial[1])+(partial[2]+partial[3]), bias, n, p.hasBias);
+        y[tile.y*p.N+n] = ming_linear_result((partial[0]+partial[1])+(partial[2]+partial[3]), bias, n, p.flags);
 }
 
 // Stage a 32x32 tile of each operand. Four SIMD groups each accumulate
@@ -120,7 +127,7 @@ kernel void ming_mm(MING_LINEAR_ARGS) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i=sg; i<32 && m+i<p.M; i+=4) {
         if (n+lane < p.N)
-            y[(m+i)*p.N+n+lane] = ming_linear_result(a[i*32+lane], bias, n+lane, p.hasBias);
+            y[(m+i)*p.N+n+lane] = ming_linear_result(a[i*32+lane], bias, n+lane, p.flags);
     }
 }
 
@@ -190,8 +197,8 @@ kernel void ming_mm_direct(MING_LINEAR_ARGS) {
             #pragma unroll
             for (uint j=0; j<2; ++j) {
                 const uint cc = n+c+j*8+col;
-                if (cc < p.N) y[rr*p.N+cc] = ming_linear_result(acc[i][j].thread_elements()[0], bias, cc, p.hasBias);
-                if (cc+1 < p.N) y[rr*p.N+cc+1] = ming_linear_result(acc[i][j].thread_elements()[1], bias, cc+1, p.hasBias);
+                if (cc < p.N) y[rr*p.N+cc] = ming_linear_result(acc[i][j].thread_elements()[0], bias, cc, p.flags);
+                if (cc+1 < p.N) y[rr*p.N+cc+1] = ming_linear_result(acc[i][j].thread_elements()[1], bias, cc+1, p.flags);
             }
         }
     }
@@ -258,7 +265,7 @@ inline void ming_small_impl(device const bfloat *x, device const uchar *w,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i=sg*32+lane; i<p.M*8; i+=128) {
         float sum = (scratch[i]+scratch[i+256])+(scratch[i+512]+scratch[i+768]);
-        y[(i/8)*p.N+n+i%8] = ming_linear_result(sum, bias, n+i%8, p.hasBias);
+        y[(i/8)*p.N+n+i%8] = ming_linear_result(sum, bias, n+i%8, p.flags);
     }
 }
 
