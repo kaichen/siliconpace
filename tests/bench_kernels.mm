@@ -332,6 +332,76 @@ void decoder_attention_roofline(const Device& device,const Pipelines& pipes) {
         }
     }
 }
+void cross_rms_bench(const Device& device,const Pipelines& pipes) {
+    constexpr uint32_t heads=8,width=128,stride=heads*width;
+    std::cout<<"rows,kv_type,variant,sample,gpu_ms\n";
+    for (uint32_t rows:{1u,4u,8u,16u,24u,32u}) @autoreleasepool {
+        const auto q=device.shared(size_t(rows)*stride*4),q_normed=device.shared(q.bytes);
+        const auto state=device.shared(size_t(rows)*sizeof(DecodeState));
+        const auto selection=device.shared(rows*4),slots=device.shared(size_t(rows)*sizeof(CacheSlot));
+        const auto half_slots=device.shared(size_t(rows)*sizeof(CacheSlot));
+        auto* cache=static_cast<CacheSlot*>(slots.contents());
+        auto* hcache=static_cast<CacheSlot*>(half_slots.contents());
+        auto* active=static_cast<uint32_t*>(selection.contents());
+        auto* states=static_cast<DecodeState*>(state.contents());
+        size_t bytes=0;
+        for (uint32_t i=0;i<rows;++i) {
+            const uint32_t frames=438-i%17*3;
+            const uint64_t span=size_t(frames)*stride*4;
+            cache[i]={0,0,bytes,bytes+span,frames,0};
+            hcache[i]={0,0,bytes/2,(bytes+span)/2,frames,0};
+            active[i]=i;states[i]={0,0,0,0,0,32,7,6};
+            bytes+=2*span;
+        }
+        const auto kv=device.shared(bytes),kv16=device.shared(bytes/2);
+        const auto q_gamma=device.shared(width*4);
+        const auto out_unfused=device.shared(q.bytes),out_fused=device.shared(q.bytes);
+        for (size_t i=0;i<q.bytes/4;++i) static_cast<float*>(q.contents())[i]=float(int(i%19)-9)/32;
+        for (size_t i=0;i<kv.bytes/4;++i) {
+            const float v=float(int(i%53)-26)/32;
+            static_cast<float*>(kv.contents())[i]=v;
+            static_cast<_Float16*>(kv16.contents())[i]=_Float16(v);
+        }
+        for (uint32_t i=0;i<width;++i)
+            static_cast<float*>(q_gamma.contents())[i]=(i&1 ? -1.0f : 1.0f)*(0.45f+0.013f*float(i));
+        Dispatch p{};
+        p.heads=heads;p.kv_heads=heads;p.head_dim=width;p.origin=1;
+        p.scale=1/std::sqrt(float(width));p.epsilon=1e-5f;
+        const auto grid=MTLSizeMake(heads,rows,1);
+        auto run_pair=[&](bool f16,bool fused) {
+            Commands cmd(device,pipes);
+            const char* kernel=f16 ? "decode_cross_fused_f16" : "decode_cross_fused";
+            Buffer mem=f16 ? kv16 : kv,map=f16 ? half_slots : slots;
+            Buffer out=fused ? out_fused : out_unfused;
+            for (int step=0;step<16;++step) {
+                if (fused) {
+                    p.flags=1;
+                    cmd.groups(kernel,{q,mem,map,state,selection,out,q_gamma},grid,128,&p,sizeof(p));
+                } else {
+                    rms(cmd,q,q_gamma,q_normed,rows*heads,width,p.epsilon);
+                    p.flags=0;
+                    cmd.groups(kernel,{q_normed,mem,map,state,selection,out,q_gamma},grid,128,&p,sizeof(p));
+                }
+            }
+            return cmd.finish()/16;
+        };
+        for (bool f16:{false,true}) {
+            run_pair(f16,false);
+            run_pair(f16,true);
+            if (std::memcmp(out_unfused.contents(),out_fused.contents(),q.bytes)!=0)
+                throw std::runtime_error("cross-rms fused output mismatch");
+            const char* kv_name=f16 ? "f16" : "f32";
+            for (uint32_t sample=0;sample<3;++sample) {
+                const bool first_fused=(sample%2)==1;
+                for (int k=0;k<2;++k) {
+                    const bool fused=(k==0) ? first_fused : !first_fused;
+                    const double ms=run_pair(f16,fused);
+                    std::cout<<rows<<','<<kv_name<<','<<(fused ? "fused" : "unfused")<<','<<sample<<','<<ms<<std::endl;
+                }
+            }
+        }
+    }
+}
 void roofline(const Device& device,const Pipelines& pipes,ggml_backend_t backend,const std::filesystem::path& directory) {
     constexpr uint32_t m=1752;
     constexpr std::array layers{0,12,24,44};
@@ -463,7 +533,7 @@ void roofline(const Device& device,const Pipelines& pipes,ggml_backend_t backend
 int main(int argc,char** argv) {
     if (argc<2 || argc>3) {
         std::cerr<<"bench_kernels Q8_GGUF [--quick|--half-gate|--clock-probe|--roofline|--gate-chain"
-                   "|--attention|--decoder-attention|--few-row]\n";
+                   "|--attention|--decoder-attention|--cross-rms|--few-row]\n";
         return 2;
     }
     const bool quick=argc==3 && std::string_view(argv[2])=="--quick";
@@ -473,14 +543,16 @@ int main(int argc,char** argv) {
     const bool chain=argc==3 && std::string_view(argv[2])=="--gate-chain";
     const bool attention=argc==3 && std::string_view(argv[2])=="--attention";
     const bool decoder_attention=argc==3 && std::string_view(argv[2])=="--decoder-attention";
+    const bool cross_rms=argc==3 && std::string_view(argv[2])=="--cross-rms";
     const bool few_row=argc==3 && std::string_view(argv[2])=="--few-row";
-    if (argc==3 && !quick && !half_gate && !clock && !sustained && !chain && !attention && !decoder_attention && !few_row) return 2;
+    if (argc==3 && !quick && !half_gate && !clock && !sustained && !chain && !attention && !decoder_attention && !cross_rms && !few_row) return 2;
     @autoreleasepool {
         Device d;
         Pipelines pipes(d,{});
         if (chain) {gate_chain(d,pipes,std::filesystem::path(argv[1]).parent_path());return 0;}
         if (attention) {attention_roofline(d,pipes);return 0;}
         if (decoder_attention) {decoder_attention_roofline(d,pipes);return 0;}
+        if (cross_rms) {cross_rms_bench(d,pipes);return 0;}
         Gguf model(argv[1]);
         if (clock) {clock_probe(d,pipes,model);return 0;}
         auto dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);

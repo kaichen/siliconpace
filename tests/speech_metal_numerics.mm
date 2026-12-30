@@ -99,7 +99,7 @@ int check_gelu_fusion(bool use_direct) {
     for (u32 bits : {16u, 8u, 4u}) {
         for (bool with_bias : {false, true}) {
             Linear op = make_linear(local, in, out, bits, with_bias, keep);
-            for (u32 rows : {1u, 6u, 24u, 32u}) {
+            for (u32 rows : {1u, 6u, 24u, 32u, 33u}) {
                 Buffer x = local.make(size_t(rows) * in);
                 for (size_t i = 0; i < size_t(rows) * in; ++i)
                     x.data()[i] = bf(next_float(-4.0f, 4.0f));
@@ -215,7 +215,7 @@ int check_short_select_and_refm() {
         }
     }
     struct Case { u32 batch, length, select; };
-    for (Case c : {Case{1,2,0}, Case{2,2,0}, Case{4,2,0}, Case{2,3,2}, Case{4,3,2}, Case{8,3,2}}) {
+    for (Case c : {Case{1,2,0}, Case{2,2,0}, Case{3,2,0}, Case{4,2,0}, Case{2,3,2}, Case{4,3,2}, Case{6,3,2}, Case{8,3,2}}) {
         u32 rows = c.batch * c.length;
         Buffer q = gpu.make(size_t(rows) * dim);
         Buffer k = gpu.make(size_t(rows) * dim);
@@ -285,13 +285,10 @@ int check_short_select_and_refm() {
                          c.batch, c.length, c.select);
             return 1;
         }
-        for (u32 b = 0; b < c.batch; ++b) {
-            size_t off = size_t(b * c.length + c.select) * dim;
-            if (std::memcmp(xRef.data() + off, xGot.data() + off, dim * sizeof(BF)) != 0) {
-                std::fprintf(stderr, "compactDelta RMS x-update mismatch: batch=%u len=%u sel=%u b=%u\n",
-                             c.batch, c.length, c.select, b);
-                return 1;
-            }
+        if (std::memcmp(xRef.data(), xGot.data(), size_t(rows) * dim * sizeof(BF)) != 0) {
+            std::fprintf(stderr, "compactDelta RMS x buffer mismatch (including non-target rows): batch=%u len=%u sel=%u\n",
+                         c.batch, c.length, c.select);
+            return 1;
         }
         for (u32 i = 0; i < kCanaryElems; ++i) {
             if (yGot.data()[size_t(c.batch) * dim + i] != kBfCanary) {
@@ -334,6 +331,60 @@ int check_short_select_and_refm() {
             }
         }
     }
+    // Check 4096-dim rounding threshold (16 vs 17) independently against CPU FP32 reference.
+    {
+        constexpr u32 k4 = 4096, n4 = 8;
+        for (u32 bits : {8u, 4u}) {
+            Linear op = make_linear(gpu, k4, n4, bits, false, keep);
+            Buffer x = gpu.make(size_t(17) * k4);
+            for (size_t i = 0; i < size_t(17) * k4; ++i)
+                x.data()[i] = bf(next_float(-1.5f, 1.5f));
+            Buffer yFull16 = gpu.make(size_t(16) * n4), yPruned16 = gpu.make(size_t(8) * n4);
+            Buffer yFull17 = gpu.make(size_t(17) * n4), yPruned17 = gpu.make(size_t(8) * n4);
+            gpu.begin();
+            gpu.linear(op, x, yFull16, 16, Activation::none, 0);
+            gpu.linear(op, x, yPruned16, 8, Activation::none, 16);
+            gpu.linear(op, x, yFull17, 17, Activation::none, 0);
+            gpu.linear(op, x, yPruned17, 8, Activation::none, 17);
+            gpu.finish();
+            const size_t bytes8 = size_t(8) * n4 * sizeof(BF);
+            if (std::memcmp(yFull16.data(), yPruned16.data(), bytes8) != 0 ||
+                std::memcmp(yFull17.data(), yPruned17.data(), bytes8) != 0) {
+                std::fprintf(stderr, "4096-dim refM threshold isolation mismatch: bits=%u\n", bits);
+                return 1;
+            }
+            if (std::memcmp(yPruned16.data(), yPruned17.data(), bytes8) == 0) {
+                std::fprintf(stderr, "4096-dim refM=16 and refM=17 outputs unexpectedly identical: bits=%u\n", bits);
+                return 1;
+            }
+            const auto *q = op.weight.data<uint8_t>();
+            for (u32 r = 0; r < 8; ++r) {
+                for (u32 c = 0; c < n4; ++c) {
+                    float accUnrounded = 0, accRounded = 0;
+                    for (u32 k = 0; k < k4; ++k) {
+                        const size_t idx = size_t(c) * k4 + k;
+                        const size_t g = idx / 64;
+                        const unsigned qv = bits == 8 ? q[idx] : ((q[idx / 2] >> ((k & 1) * 4)) & 15);
+                        const float wf = float(qv) * f32(op.scale.data()[g]) + f32(op.offset.data()[g]);
+                        const float xf = f32(x.data()[size_t(r) * k4 + k]);
+                        accUnrounded += xf * wf;
+                        accRounded += xf * f32(bf(wf));
+                    }
+                    const float got16 = f32(yPruned16.data()[size_t(r) * n4 + c]);
+                    const float got17 = f32(yPruned17.data()[size_t(r) * n4 + c]);
+                    const float exp16 = f32(bf(accUnrounded));
+                    const float exp17 = f32(bf(accRounded));
+                    if (!std::isfinite(got16) || !std::isfinite(got17) ||
+                        std::fabs(got16 - exp16) > std::max(0.05f, std::fabs(exp16) * 0.02f) ||
+                        std::fabs(got17 - exp17) > std::max(0.05f, std::fabs(exp17) * 0.02f)) {
+                        std::fprintf(stderr, "4096-dim CPU oracle mismatch: bits=%u r=%u c=%u got=(%g,%g) exp=(%g,%g)\n",
+                                     bits, r, c, got16, got17, exp16, exp17);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -353,7 +404,7 @@ int check_swiglu_fusion(bool use_direct) {
         for (bool with_bias : {false, true}) {
             Linear gate = make_linear(local, in, out, bits, with_bias, keep);
             Linear up = make_linear(local, in, out, bits, with_bias, keep);
-            for (u32 rows : {1u, 6u, 24u, 32u}) {
+            for (u32 rows : {1u, 6u, 24u, 32u, 33u}) {
                 Buffer x = local.make(size_t(rows) * in);
                 for (size_t i = 0; i < size_t(rows) * in; ++i)
                     x.data()[i] = bf(next_float(-4.0f, 4.0f));
@@ -400,30 +451,43 @@ int check_archive_and_lifecycle() {
         std::error_code ec;
         fs::remove_all(dir, ec);
     };
+    // Cold (DIRECT_MM=0) -> incremental (+3 direct) -> hot (27) -> subset (24).
     setenv("PACESPEECH_SHADER_CACHE", dir.c_str(), 1);
-    setenv("PACESPEECH_DIRECT_MM", "1", 1);
+    setenv("PACESPEECH_DIRECT_MM", "0", 1);
     unsetenv("PACESPEECH_RETAINED_CB");
+    auto count_arcs = [&] {
+        size_t n = 0;
+        for (const auto &entry : fs::directory_iterator(dir))
+            if (entry.path().extension() == ".metalarc") ++n;
+        return n;
+    };
+    auto find_arc = [&] {
+        for (const auto &entry : fs::directory_iterator(dir))
+            if (entry.path().extension() == ".metalarc") return entry.path();
+        return fs::path{};
+    };
     {
         Metal cold;
-        if (cold.archiveHits != 0 || !cold.unretainedCB) {
-            std::fprintf(stderr, "Cold Metal unexpected state: hits=%zu unretained=%d\n",
-                         cold.archiveHits, int(cold.unretainedCB));
+        if (cold.archiveHits != 0 || !cold.unretainedCB || count_arcs() != 1) {
+            std::fprintf(stderr, "Cold Metal unexpected state: hits=%zu unretained=%d arcs=%zu\n",
+                         cold.archiveHits, int(cold.unretainedCB), count_arcs());
             cleanup();
             return 1;
         }
-        size_t arcCount = 0;
-        for (const auto &entry : fs::directory_iterator(dir))
-            if (entry.path().extension() == ".metalarc") ++arcCount;
-        if (arcCount != 1) {
-            std::fprintf(stderr, "Expected 1 .metalarc file, found %zu\n", arcCount);
+    }
+    setenv("PACESPEECH_DIRECT_MM", "1", 1);
+    {
+        Metal inc;
+        if (inc.archiveHits != 24) {
+            std::fprintf(stderr, "Incremental Metal expected 24 hits, got %zu\n", inc.archiveHits);
             cleanup();
             return 1;
         }
     }
     {
         Metal hot;
-        if (hot.archiveHits == 0) {
-            std::fprintf(stderr, "Hot Metal had 0 archive hits\n");
+        if (hot.archiveHits != 27) {
+            std::fprintf(stderr, "Hot Metal expected 27 hits, got %zu\n", hot.archiveHits);
             cleanup();
             return 1;
         }
@@ -441,7 +505,7 @@ int check_archive_and_lifecycle() {
             cleanup();
             return 1;
         }
-        // Compare default unretainedCB vs explicit retained CB on linear output.
+        // Compare default unretainedCB vs explicit retained CB on rows=24 (ming_small) and rows=32 (ming_mm_direct).
         setenv("PACESPEECH_RETAINED_CB", "1", 1);
         Metal retained;
         if (retained.unretainedCB) {
@@ -450,21 +514,56 @@ int check_archive_and_lifecycle() {
             return 1;
         }
         std::vector<Buffer> keep;
-        constexpr u32 in = 128, out = 64, rows = 24;
+        constexpr u32 in = 128, out = 64;
         Linear op = make_linear(hot, in, out, 8, true, keep);
-        Buffer x = hot.make(size_t(rows) * in);
-        for (size_t i = 0; i < size_t(rows) * in; ++i)
-            x.data()[i] = bf(next_float(-2.0f, 2.0f));
-        Buffer yUnret = hot.make(size_t(rows) * out);
-        Buffer yRet = retained.make(size_t(rows) * out);
-        hot.begin();
-        hot.linear(op, x, yUnret, rows, Activation::gelu);
-        hot.finish();
-        retained.begin();
-        retained.linear(op, x, yRet, rows, Activation::gelu);
-        retained.finish();
-        if (std::memcmp(yUnret.data(), yRet.data(), size_t(rows) * out * sizeof(BF)) != 0) {
-            std::fprintf(stderr, "Unretained vs retained CB mismatch\n");
+        for (u32 rows : {24u, 32u}) {
+            Buffer x = hot.make(size_t(rows) * in);
+            for (size_t i = 0; i < size_t(rows) * in; ++i)
+                x.data()[i] = bf(next_float(-2.0f, 2.0f));
+            Buffer yUnret = hot.make(size_t(rows) * out);
+            Buffer yRet = retained.make(size_t(rows) * out);
+            hot.begin();
+            hot.linear(op, x, yUnret, rows, Activation::gelu);
+            hot.finish();
+            retained.begin();
+            retained.linear(op, x, yRet, rows, Activation::gelu);
+            retained.finish();
+            if (std::memcmp(yUnret.data(), yRet.data(), size_t(rows) * out * sizeof(BF)) != 0) {
+                std::fprintf(stderr, "Unretained vs retained CB mismatch: rows=%u\n", rows);
+                cleanup();
+                return 1;
+            }
+        }
+    }
+    setenv("PACESPEECH_DIRECT_MM", "0", 1);
+    unsetenv("PACESPEECH_RETAINED_CB");
+    {
+        Metal subset;
+        if (subset.archiveHits != 24) {
+            std::fprintf(stderr, "Subset Metal expected 24 hits, got %zu\n", subset.archiveHits);
+            cleanup();
+            return 1;
+        }
+    }
+    // Truncated/corrupt .metalarc must safely rebuild and hit 27 on the next load.
+    {
+        fs::path arc = find_arc();
+        if (arc.empty()) { cleanup(); return 1; }
+        FILE *f = std::fopen(arc.c_str(), "wb");
+        if (!f) { cleanup(); return 1; }
+        const char garbage[16] = "corrupt-archive";
+        std::fwrite(garbage, 1, sizeof(garbage), f);
+        std::fclose(f);
+        setenv("PACESPEECH_DIRECT_MM", "1", 1);
+        Metal rebuilt;
+        if (rebuilt.archiveHits != 0) {
+            std::fprintf(stderr, "Corrupt archive unexpectedly reported hits=%zu\n", rebuilt.archiveHits);
+            cleanup();
+            return 1;
+        }
+        Metal afterRebuild;
+        if (afterRebuild.archiveHits != 27) {
+            std::fprintf(stderr, "After corrupt rebuild expected 27 hits, got %zu\n", afterRebuild.archiveHits);
             cleanup();
             return 1;
         }
@@ -487,6 +586,8 @@ int check_archive_and_lifecycle() {
 
 int main() {
     @autoreleasepool {
+        // Keep test runs isolated from the user's production shader cache.
+        setenv("PACESPEECH_SHADER_CACHE", "", 1);
         if (check_gelu_fusion(true) != 0) return 1;
         if (check_gelu_fusion(false) != 0) return 1;
         if (check_swiglu_fusion(true) != 0) return 1;

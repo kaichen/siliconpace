@@ -199,8 +199,11 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
             if (!p && [archive addComputePipelineFunctionsWithDescriptor:desc error:&error])
                 archiveChanged = true;
         }
-        if (!p) p = [device newComputePipelineStateWithDescriptor:desc
-            options:MTLPipelineOptionNone reflection:nil error:&error];
+        if (!p) {
+            desc.binaryArchives = nil;
+            p = [device newComputePipelineStateWithDescriptor:desc
+                options:MTLPipelineOptionNone reflection:nil error:&error];
+        }
         if (!p) throw std::runtime_error(describe(error));
         return p;
     };
@@ -236,7 +239,8 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
     upsample = pipeline(@"ming_upsample");
     auto probe = pipeline(@"ming_probe_lane_map");
     if (archiveChanged && archive && !archivePath.empty()) {
-        const auto temp = archivePath.string() + "." + std::to_string(getpid()) + ".tmp";
+        const auto uuid = NSUUID.UUID.UUIDString.UTF8String ?: "0";
+        const auto temp = archivePath.string() + "." + std::to_string(getpid()) + "." + uuid + ".tmp";
         NSURL *tmpUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:temp.c_str()]];
         NSError *saveErr = nil;
         std::error_code saveEc;

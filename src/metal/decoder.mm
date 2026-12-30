@@ -145,24 +145,29 @@ std::vector<DecodeResult> Decoder::run_batch(Arena& arena,std::span<const CrossC
                [&](uint32_t slot,DecodeResult result) {results[slot]=std::move(result);});
     return results;
 }
+namespace {
+struct ArenaRewind {
+    Arena& arena;
+    size_t mark;
+    ~ArenaRewind() { arena.rewind(mark); }
+};
+}
 std::vector<float> Decoder::diagnostic_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const {
-    const auto mark=arena.mark();
+    ArenaRewind guard{arena,arena.mark()};
     std::vector<CrossCache> slots(mode_==KvMode::b4 ? 4 : mode_==KvMode::b8 ? 8 : 1);
     slots.front()=cache;
     std::vector<float> logits(m_.vocab);
     run_stream(arena,slots,prefix,1,1,[](auto){return 1;},[](uint32_t,DecodeResult){},logits);
-    arena.rewind(mark);
     return logits;
 }
 std::vector<float> Decoder::diagnostic_step_logits(Arena& arena,const CrossCache& cache,
                                                    std::span<const uint32_t> prefix) const {
-    const auto mark=arena.mark();
+    ArenaRewind guard{arena,arena.mark()};
     const size_t slot_count=mode_==KvMode::b4 ? 4 : mode_==KvMode::b8 ? 8 : (pipes_.full_production() ? 2 : 1);
     std::vector<CrossCache> slots(slot_count);
     slots.front()=cache;
     std::vector<float> logits(m_.vocab);
     run_stream(arena,slots,prefix,1,2,[](auto){return 1;},[](uint32_t,DecodeResult){},{},{},logits);
-    arena.rewind(mark);
     return logits;
 }
 void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<const uint32_t> prompt,
@@ -219,6 +224,14 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         for (auto page:pages[slot]) arena.release(page);
         pages[slot].clear();
     };
+    struct PagesGuard {
+        Arena& arena;
+        std::vector<std::vector<uint32_t>>& pages;
+        ~PagesGuard() {
+            for (auto& slot_pages:pages)
+                for (auto page:slot_pages) arena.release(page);
+        }
+    } pages_guard{arena,pages};
     const bool full=!bounded && m_.d==1280 && m_.a==128 && m_.q_heads==2*m_.kv_heads;
     const bool production=batch>1 && pipes_.full_production();
     const bool paired_self=full && full_paired_self(production) && !disable_fast_decode_;

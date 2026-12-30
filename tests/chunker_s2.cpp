@@ -56,7 +56,7 @@ int main() {
     ReplayEntry valid_rows_only{.route = EncoderJob::Route::ane, .valid_rows = 427};
     validate_replay_entry(valid_rows_only, 0, {0, 545600}, 427, "legacy");
     CHECK(throws([&] { validate_replay_entry(valid_rows_only, 0, {0, 545600}, 427, "s2"); }));
-    CHECK(throws([&] { validate_replay_entry(valid_rows_only, 0, {0, 545760}, 428, "legacy"); }));
+    CHECK(throws([&] { validate_replay_entry(valid_rows_only, 0, {0, 546720}, 428, "legacy"); }));
 
     // Calling Digest::finish() twice must return the exact same SHA-256.
     Digest d;

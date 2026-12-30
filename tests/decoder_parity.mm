@@ -162,11 +162,11 @@ void cross_feed_pages(const Device& device,const Pipelines& pipes,const std::fil
                 Decoder fast_dec(device,pipes,model,weights,true,mode,false);
                 const auto ref_pre=ref_dec.diagnostic_logits(arena,cache,prefix);
                 const auto fast_pre=fast_dec.diagnostic_logits(arena,cache,prefix);
-                const auto ref_step=ref_dec.diagnostic_step_logits(arena,cache,prefix);
-                const auto fast_step=fast_dec.diagnostic_step_logits(arena,cache,prefix);
                 const std::string tag=(source==encoded.get() ? "Crisp " : "Flash ")+std::string(mode==KvMode::b4 ? "b4" : "b8");
                 compare_fast_logits((tag+" prefill").c_str(),ref_pre,fast_pre,0.05f);
                 CHECK(top2(ref_pre).id1==top2(fast_pre).id1);
+                const auto ref_step=ref_dec.diagnostic_step_logits(arena,cache,prefix);
+                const auto fast_step=fast_dec.diagnostic_step_logits(arena,cache,prefix);
                 compare_fast_logits((tag+" gen-step").c_str(),ref_step,fast_step,0.05f);
                 CHECK(arena.peak()<arena.capacity());
                 arena.release(cache.lease);

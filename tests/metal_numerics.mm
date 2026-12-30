@@ -728,6 +728,40 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         CHECK(std::memcmp(unfused_f16.contents(),fused_f16.contents(),q.bytes)==0);
         CHECK(std::memcmp(unfused_gen_f16.contents(),fused_gen_f16.contents(),q.bytes)==0);
     }
+    // Realistic Generation shape (origin=1, rows=slots=4) with out-of-order selection,
+    // stopped slot 1, 1-frame slot 2, non-constant gamma, and a near-zero energy head.
+    {
+        std::vector<float> q_gen(size_t(slots)*heads*width);
+        std::generate(q_gen.begin(),q_gen.end(),sample);
+        // Make head 0 of slot 0 (row 2, 438 frames) near-zero energy to exercise epsilon handling.
+        for (uint32_t i=0;i<width;++i) q_gen[(2*heads+0)*width+i]=1e-4f*(i&1 ? -1.0f : 1.0f);
+        auto qg=copy(d,q_gen),qg_normed=d.shared(qg.bytes);
+        auto unfused_f32=d.shared(qg.bytes),fused_f32=d.shared(qg.bytes);
+        auto unfused_gen_f32=d.shared(qg.bytes),fused_gen_f32=d.shared(qg.bytes);
+        auto unfused_f16=d.shared(qg.bytes),fused_f16=d.shared(qg.bytes);
+        auto unfused_gen_f16=d.shared(qg.bytes),fused_gen_f16=d.shared(qg.bytes);
+        const auto gen_grid=MTLSizeMake(heads,slots,1);
+        const auto saved_origin=p.origin;
+        p.origin=1;p.epsilon=1e-5f;
+        Commands gen_cmd(d,pipes);
+        rms(gen_cmd,qg,q_gamma,qg_normed,slots*heads,width,p.epsilon);
+        p.flags=0;
+        gen_cmd.groups("decode_cross",{qg_normed,kv,map,state,unfused_f32,selected,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.groups("decode_cross_fused",{qg_normed,kv,map,state,selected,unfused_gen_f32,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.groups("decode_cross_f16",{qg_normed,packed,half_map,state,unfused_f16,selected,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.groups("decode_cross_fused_f16",{qg_normed,packed,half_map,state,selected,unfused_gen_f16,q_gamma},gen_grid,128,&p,sizeof(p));
+        p.flags=1;
+        gen_cmd.groups("decode_cross",{qg,kv,map,state,fused_f32,selected,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.groups("decode_cross_fused",{qg,kv,map,state,selected,fused_gen_f32,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.groups("decode_cross_f16",{qg,packed,half_map,state,fused_f16,selected,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.groups("decode_cross_fused_f16",{qg,packed,half_map,state,selected,fused_gen_f16,q_gamma},gen_grid,128,&p,sizeof(p));
+        gen_cmd.finish();
+        p.origin=saved_origin;
+        CHECK(std::memcmp(unfused_f32.contents(),fused_f32.contents(),qg.bytes)==0);
+        CHECK(std::memcmp(unfused_gen_f32.contents(),fused_gen_f32.contents(),qg.bytes)==0);
+        CHECK(std::memcmp(unfused_f16.contents(),fused_f16.contents(),qg.bytes)==0);
+        CHECK(std::memcmp(unfused_gen_f16.contents(),fused_gen_f16.contents(),qg.bytes)==0);
+    }
     p.flags=0;
     p.kv_heads=kv_heads;
     Commands self(d,pipes);
@@ -773,6 +807,45 @@ void direct_and_nan_poison(const Device& d,const Pipelines& pipes) {
             near(gf[i],rf[i],1e-3f);
         }
         for (size_t i=0;i<canary_elems;++i) CHECK(gp[size_t(rows)*out+i]==canary);
+    }
+    // Verify dense(..., fast_decode=true) routes to dec_mma8_direct_q8_0 iff lane probe succeeded
+    // and neither direct override env var disables it.
+    {
+        auto direct_flag_val=[](const char* name,bool fallback) {
+            const char* v=std::getenv(name);
+            if (v && (std::string_view(v)=="1" || std::string_view(v)=="on")) return true;
+            if (v && (std::string_view(v)=="0" || std::string_view(v)=="off")) return false;
+            return fallback;
+        };
+        const bool direct_dec8=direct_flag_val("PACETRANSCRIBE_DIRECT_DEC8",
+                                               direct_flag_val("PACETRANSCRIBE_APPLE9_DIRECT",true));
+        const bool expect_direct=expect_ok && direct_dec8;
+        constexpr uint32_t rows=7;
+        std::vector<float> input(size_t(rows)*in);
+        for (size_t i=0;i<input.size();++i) input[i]=float(int(i%37)-18)*0.25f;
+        auto x=copy(d,input),res=copy(d,std::vector<float>(size_t(rows)*out,0.5f));
+        auto got=d.shared(size_t(rows)*out*4),ref=d.shared(size_t(rows)*out*4);
+        std::string json;
+        {
+            Counters counters(true);
+            Commands cmd(d,pipes);
+            dense(cmd,x,weights,res,res,ref,rows,in,out,WeightType::q8_0,2,1.0f,true,0,false);
+            dense(cmd,x,weights,res,res,got,rows,in,out,WeightType::q8_0,2,1.0f,true,0,true);
+            cmd.finish();
+            json=counters.json();
+        }
+        if (expect_direct) {
+            CHECK(json.find("\"dec_mma8_direct_q8_0\"")!=std::string::npos);
+        } else {
+            CHECK(json.find("\"dec_mma8_direct_q8_0\"")==std::string::npos);
+            CHECK(json.find("\"dec_mma8_q8_0\"")!=std::string::npos);
+        }
+        const auto* gf=static_cast<const float*>(got.contents());
+        const auto* rf=static_cast<const float*>(ref.contents());
+        for (size_t i=0;i<size_t(rows)*out;++i) {
+            CHECK(std::isfinite(gf[i]));
+            near(gf[i],rf[i],5e-3f);
+        }
     }
     // Check decode_down64_q8_0 tail rows (33, 63, 64) with NaN poisoning + canary.
     {

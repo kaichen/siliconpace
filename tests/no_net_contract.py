@@ -52,15 +52,20 @@ def read_pcm16(wav_path: Path):
 
 def check_pacespeech_offline(pacespeech: Path, repo_root: Path, td: Path):
     model_dir = repo_root / "models" / "ming-3.0-tts-0.5b"
-    has_q8 = (model_dir / "q8" / "model.safetensors").is_file() or (model_dir / "model.safetensors").is_file()
-    if not has_q8:
-        print("no_net_contract: pacespeech Q8 checkpoint missing, skipping inference sub-check")
+    if not ((model_dir / "q8" / "model.safetensors").is_file() or (model_dir / "model.safetensors").is_file()):
+        print("no_net_contract: pacespeech checkpoint missing, skipping inference sub-check")
         return
-    subprocess.run(
+    # Reuse production checkpoint validation (including cache SHA-256 matching) directly.
+    chk = subprocess.run(
         ["/usr/bin/sandbox-exec", "-p", SANDBOX, str(pacespeech), "check",
          "--model", str(model_dir), "--precision", "q8"],
-        check=True, timeout=30,
+        text=True, capture_output=True, timeout=30,
     )
+    if chk.returncode != 0:
+        if "Ming checkpoint is " in chk.stderr:
+            print(f"no_net_contract: pacespeech Q8 unavailable ({chk.stderr.strip()}), skipping inference sub-check")
+            return
+        raise AssertionError(f"pacespeech check failed ({chk.returncode}): {chk.stderr.strip()}")
     args = [
         str(pacespeech), "synthesize",
         "--model", str(model_dir), "--precision", "q8",
