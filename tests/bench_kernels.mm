@@ -289,15 +289,16 @@ void decoder_attention_roofline(const Device& device,const Pipelines& pipes) {
             bytes+=2*span;
         }
         const auto kv=device.shared(bytes),partial=device.shared(size_t(rows)*heads*4*FullCrossPartialFloats*sizeof(float));
-        const auto output=device.shared(q.bytes),oracle=device.shared(q.bytes);
+        const auto output=device.shared(q.bytes),oracle=device.shared(q.bytes),q_gamma=device.shared(width*4);
         for (size_t i=0;i<q.bytes/4;++i) static_cast<float*>(q.contents())[i]=float(int(i%19)-9)/32;
         for (size_t i=0;i<kv.bytes/4;++i) static_cast<float*>(kv.contents())[i]=float(int(i%53)-26)/32;
+        std::fill_n(static_cast<float*>(q_gamma.contents()),width,1.0f);
         Dispatch p{};p.heads=heads;p.kv_heads=heads;p.head_dim=width;p.origin=1;p.scale=1/std::sqrt(float(width));
         auto run=[&](uint32_t splits,bool exact,Buffer out) {
             Commands cmd(device,pipes);
             const auto grid=MTLSizeMake(heads,rows,1);
             for (int step=0;step<16;++step) {
-                if (splits==1) cmd.groups("decode_cross",{q,kv,slots,state,out,selection},grid,128,&p,sizeof(p));
+                if (splits==1) cmd.groups("decode_cross",{q,kv,slots,state,out,selection,q_gamma},grid,128,&p,sizeof(p));
                 else {
                     p.extent=splits;
                     cmd.groups(exact?"decode_cross_partial_exact":"decode_cross_partial",

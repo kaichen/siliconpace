@@ -615,11 +615,14 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
     std::generate(query.begin(),query.end(),sample);
     const auto q=copy(d,query),reference=d.shared(q.bytes),result=d.shared(q.bytes);
     const auto partial=d.shared(size_t(rows)*heads*4*FullCrossPartialFloats*sizeof(float));
+    std::vector<float> q_gamma_host(width);
+    for (uint32_t i=0;i<width;++i) q_gamma_host[i]=(i&1 ? -1.0f : 1.0f)*(0.45f+0.013f*float(i));
+    const auto q_gamma=copy(d,q_gamma_host);
     Dispatch p{};
-    p.heads=heads;p.kv_heads=heads;p.head_dim=width;p.origin=prompt;p.scale=1/std::sqrt(float(width));
+    p.heads=heads;p.kv_heads=heads;p.head_dim=width;p.origin=prompt;p.scale=1/std::sqrt(float(width));p.flags=0;
     const auto grid=MTLSizeMake(heads,rows,1);
     Commands ref(d,pipes);
-    ref.groups("decode_cross",{q,kv,map,state,reference,selected},grid,128,&p,sizeof(p));
+    ref.groups("decode_cross",{q,kv,map,state,reference,selected,q_gamma},grid,128,&p,sizeof(p));
     ref.finish();
     for (const auto splits:{2u,4u}) {
         p.extent=splits;
@@ -633,7 +636,7 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         if (splits==2) {
             auto fused=d.shared(q.bytes);
             Commands check(d,pipes);
-            check.groups("decode_cross_fused",{q,kv,map,state,selected,fused},grid,128,&p,sizeof(p));
+            check.groups("decode_cross_fused",{q,kv,map,state,selected,fused,q_gamma},grid,128,&p,sizeof(p));
             check.finish();
             CHECK(std::memcmp(fused.contents(),result.contents(),result.bytes)==0);
         }
@@ -664,8 +667,9 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
     p.rows=slots;p.epsilon=1e-5f;p.flags=1;
     Commands half(d,pipes);
     half.groups("cross_scatter",{keys,v,gamma,packed,half_map,offsets},MTLSizeMake(blocks,1,1),32,&p,sizeof(p));
-    half.groups("decode_cross_f16",{q,packed,half_map,state,reference,selected},grid,128,&p,sizeof(p));
-    half.groups("decode_cross_fused_f16",{q,packed,half_map,state,selected,result},grid,128,&p,sizeof(p));
+    p.flags=0;
+    half.groups("decode_cross_f16",{q,packed,half_map,state,reference,selected,q_gamma},grid,128,&p,sizeof(p));
+    half.groups("decode_cross_fused_f16",{q,packed,half_map,state,selected,result,q_gamma},grid,128,&p,sizeof(p));
     half.finish();
     for (uint32_t row=0;row<rows;++row) for (uint32_t h=0;h<heads;++h) {
         const auto slot=order[row/prompt],idx=(row*heads+h)*width;
@@ -697,9 +701,37 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
             for (auto buf:{reference,result}) near(static_cast<float*>(buf.contents())[idx+i],expected,1e-5f);
         }
     }
+    // Verify fused Cross-Q RMS (p.flags = 1) matches standalone rms + unfused attention bit-for-bit
+    // on both Prefill (decode_cross / decode_cross_f16) and Generation (decode_cross_fused / _f16).
+    {
+        auto q_normed=d.shared(q.bytes);
+        auto unfused_f32=d.shared(q.bytes),fused_f32=d.shared(q.bytes);
+        auto unfused_gen_f32=d.shared(q.bytes),fused_gen_f32=d.shared(q.bytes);
+        auto unfused_f16=d.shared(q.bytes),fused_f16=d.shared(q.bytes);
+        auto unfused_gen_f16=d.shared(q.bytes),fused_gen_f16=d.shared(q.bytes);
+        p.epsilon=1e-5f;
+        Commands norm_cmd(d,pipes);
+        rms(norm_cmd,q,q_gamma,q_normed,rows*heads,width,p.epsilon);
+        p.flags=0;
+        norm_cmd.groups("decode_cross",{q_normed,kv,map,state,unfused_f32,selected,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.groups("decode_cross_fused",{q_normed,kv,map,state,selected,unfused_gen_f32,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.groups("decode_cross_f16",{q_normed,packed,half_map,state,unfused_f16,selected,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.groups("decode_cross_fused_f16",{q_normed,packed,half_map,state,selected,unfused_gen_f16,q_gamma},grid,128,&p,sizeof(p));
+        p.flags=1;
+        norm_cmd.groups("decode_cross",{q,kv,map,state,fused_f32,selected,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.groups("decode_cross_fused",{q,kv,map,state,selected,fused_gen_f32,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.groups("decode_cross_f16",{q,packed,half_map,state,fused_f16,selected,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.groups("decode_cross_fused_f16",{q,packed,half_map,state,selected,fused_gen_f16,q_gamma},grid,128,&p,sizeof(p));
+        norm_cmd.finish();
+        CHECK(std::memcmp(unfused_f32.contents(),fused_f32.contents(),q.bytes)==0);
+        CHECK(std::memcmp(unfused_gen_f32.contents(),fused_gen_f32.contents(),q.bytes)==0);
+        CHECK(std::memcmp(unfused_f16.contents(),fused_f16.contents(),q.bytes)==0);
+        CHECK(std::memcmp(unfused_gen_f16.contents(),fused_gen_f16.contents(),q.bytes)==0);
+    }
+    p.flags=0;
     p.kv_heads=kv_heads;
     Commands self(d,pipes);
-    self.groups("decode_self_gqa",{q,kv,map,state,reference,selected},grid,128,&p,sizeof(p));
+    self.groups("decode_self_gqa",{q,kv,map,state,reference,selected,q_gamma},grid,128,&p,sizeof(p));
     self.groups("decode_self_pair",{q,kv,map,state,result,selected},MTLSizeMake(kv_heads,rows,1),128,&p,sizeof(p));
     self.finish();
     CHECK(std::memcmp(reference.contents(),result.contents(),result.bytes)==0);

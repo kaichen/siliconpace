@@ -70,7 +70,8 @@ kernel void cross_pack(device const float* raw_key [[buffer(0)]],device const fl
 template<class V, bool Cross>
 inline void decode_attention(device const float* query,device const uchar* arena,
     device const CacheSlot* slots,device const DecodeState* state,device float* out,
-    device const uint* selected,constant Dispatch& p,uint2 group,uint simd,uint lane,threadgroup float* stage) {
+    device const uint* selected,device const float* q_gamma,constant Dispatch& p,
+    uint2 group,uint simd,uint lane,threadgroup float* stage) {
     const uint row=group.y,slot=selected[row/p.origin],head=group.x,hd=p.head_dim;
     out+=(row*p.heads+head)*hd;
     if (state[slot].stopped) {
@@ -86,6 +87,11 @@ inline void decode_attention(device const float* query,device const uchar* arena
     const uint first=min(count,part*simd),last=min(count,first+part);
     float q[5], moment[5]={};
     for (uint a=0;a<5;++a) q[a]=(lane+32*a<hd) ? query[lane+32*a] : 0;
+    if (Cross && (p.flags & 1) && hd==128 && first<last) {
+        float q4[4]={q[0],q[1],q[2],q[3]};
+        rms_norm_head128(q4,q_gamma,p.epsilon,lane);
+        for (uint a=0;a<4;++a) q[a]=q4[a];
+    }
     float peak=-INFINITY,mass=0;
     for (uint start=first;start<last;start+=8) {
         const uint n=min(last-start,8u);
@@ -128,11 +134,12 @@ inline void decode_attention(device const float* query,device const uchar* arena
 #define BATCH_ATTENTION(NAME,TYPE,CROSS) \
 kernel void NAME(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]], \
     device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]], \
-    device float* output [[buffer(4)]],device const uint* selected [[buffer(5)]],constant Dispatch& p [[buffer(6)]], \
+    device float* output [[buffer(4)]],device const uint* selected [[buffer(5)]], \
+    device const float* q_gamma [[buffer(6)]],constant Dispatch& p [[buffer(7)]], \
     uint2 group [[threadgroup_position_in_grid]],uint simd [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float stage[4*162]; \
-    decode_attention<TYPE,CROSS>(q,arena,slots,state,output,selected,p,group,simd,lane,stage); \
+    decode_attention<TYPE,CROSS>(q,arena,slots,state,output,selected,q_gamma,p,group,simd,lane,stage); \
 }
 BATCH_ATTENTION(decode_self_gqa,half,false)
 BATCH_ATTENTION(decode_cross,float,true)

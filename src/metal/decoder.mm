@@ -231,6 +231,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         p.rows=rows;p.type=uint32_t(m_.emb.tensor->type);p.in_width=m_.e;
         p.weight_stride=row_bytes(m_.emb.tensor->type,m_.e);p.flags=prefill;p.origin=tokens;
         cmd.threads("embed_slots",{initial_ids,w_.bind(m_.emb),states,selection,x},size_t(rows)*m_.e,&p);
+        p.flags=0;
         auto project=[&](Buffer src,Matrix matrix,Buffer dst,Buffer residual={}) {
             linear(cmd,w_,src,matrix,dst,rows,nullptr,residual,1,0,true,false,fast_decode);
         };
@@ -250,27 +251,33 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             } else {
                 cmd.groups("decode_qk_rope_append",{q,k,v,w_.bind(l.q_norm),w_.bind(l.k_norm),memory,descriptors,states,selection},
                            MTLSizeMake(m_.q_heads+m_.kv_heads,rows,1),32,&p,sizeof(p));
-                cmd.groups(paired_self?"decode_self_pair":"decode_self_gqa",{q,memory,descriptors,states,h,selection},
+                cmd.groups(paired_self?"decode_self_pair":"decode_self_gqa",
+                           paired_self ? std::initializer_list<Buffer>{q,memory,descriptors,states,h,selection}
+                                       : std::initializer_list<Buffer>{q,memory,descriptors,states,h,selection,w_.null()},
                            MTLSizeMake(paired_self?m_.kv_heads:m_.q_heads,rows,1),128,&p,sizeof(p));
             }
             project(h,l.out,x,x);
             rms(cmd,x,w_.bind(l.cross_norm),h,rows,m_.e,m_.dec_eps);
             project(h,l.cq,q);
-            rms(cmd,q,w_.bind(l.cq_norm),q,rows*m_.q_heads,m_.a,m_.dec_eps);
+            const bool fuse_cq=!bounded && m_.a==128 && (prefill || fused_cross || cross_splits==1);
+            if (!fuse_cq) rms(cmd,q,w_.bind(l.cq_norm),q,rows*m_.q_heads,m_.a,m_.dec_eps);
             p.kv_heads=m_.q_heads;
+            p.flags=fuse_cq ? 1u : 0u;
             if (bounded) cmd.groups(mode_==KvMode::b4 ? "dec_attn_cross_q8" : "dec_attn_cross_q4",
                 {q,memory,descriptors,states,h,selection,page_table},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             else if (!prefill && fused_cross)
                 cmd.groups(mode_==KvMode::f16 ? "decode_cross_fused_f16" : "decode_cross_fused",
-                           {q,memory,descriptors,states,selection,h},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+                           {q,memory,descriptors,states,selection,h,w_.bind(l.cq_norm)},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             else if (!prefill && cross_splits>1) {
+                p.flags=0;
                 p.extent=cross_splits;
                 cmd.groups(cross_exact?"decode_cross_partial_exact":"decode_cross_partial",{q,memory,descriptors,states,selection,cross_partial},
                            MTLSizeMake(m_.q_heads,rows,cross_splits),128/cross_splits,&p,sizeof(p));
                 p.extent=cross_partials;
                 cmd.groups("decode_cross_merge",{cross_partial,h},MTLSizeMake(m_.q_heads,rows,1),32,&p,sizeof(p));
             } else cmd.groups(mode_==KvMode::f16 ? "decode_cross_f16" : "decode_cross",
-                              {q,memory,descriptors,states,h,selection},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+                              {q,memory,descriptors,states,h,selection,w_.bind(l.cq_norm)},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+            p.flags=0;
             project(h,l.co,x,x);
             feed_forward(cmd,w_,l.ff,x,h,gate,up,rows,m_.e,m_.dec_eps,1,true,{},{},{},fast_decode);
         }

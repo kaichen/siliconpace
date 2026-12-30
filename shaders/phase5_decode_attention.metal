@@ -35,11 +35,13 @@ inline void full_cross_block(thread const float (&query)[4],device const T* key,
 
 template<typename T>
 inline void full_cross_moments(device const float* q,device const T* key,device const T* value,
+    device const float* q_gamma,uint flags,float eps,
     uint stride,uint first,uint last,float dot_scale,uint lane,thread float& peak,thread float& mass,
     thread float (&moments)[4]) {
     float query[4];
     #pragma unroll
     for (uint i=0;i<4;++i) query[i]=q[lane+32*i];
+    if ((flags & 1) && first<last) rms_norm_head128(query,q_gamma,eps,lane);
     uint base=first;
     for (;base+8<=last;base+=8)
         full_cross_block<true>(query,key,value,stride,base,last,dot_scale,lane,peak,mass,moments);
@@ -50,7 +52,8 @@ inline void full_cross_moments(device const float* q,device const T* key,device 
 // Preserve the 2x2 partition boundaries and order of the split production reduction.
 template<typename T>
 inline void fused_cross(device const float* q,device const uchar* arena,device const CacheSlot* slots,
-    device const DecodeState* state,device const uint* selected,device float* output,constant Dispatch& p,
+    device const DecodeState* state,device const uint* selected,device float* output,
+    device const float* q_gamma,constant Dispatch& p,
     uint2 group,uint simd,uint lane,threadgroup float* split) {
     const uint row=group.y,head=group.x,slot=selected[row/p.origin],stripe=row*p.heads+head;
     const uint n=state[slot].stopped ? 0 : slots[slot].frames;
@@ -59,7 +62,7 @@ inline void fused_cross(device const float* q,device const uchar* arena,device c
     const auto k=reinterpret_cast<device const T*>(arena+slots[slot].cross_key)+head*128;
     const auto v=reinterpret_cast<device const T*>(arena+slots[slot].cross_value)+head*128;
     float peak=-INFINITY,mass=0,weighted[4]={};
-    full_cross_moments(q+stripe*128,k,v,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
+    full_cross_moments(q+stripe*128,k,v,q_gamma,p.flags,p.epsilon,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
     auto here=split+simd*CrossPartial;
     if (lane==0) {here[0]=peak;here[1]=mass;}
     for (uint i=0;i<4;++i) here[2+lane+i*32]=weighted[i];
@@ -91,10 +94,11 @@ inline void fused_cross(device const float* q,device const uchar* arena,device c
 kernel void NAME(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]], \
     device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]], \
     device const uint* selected [[buffer(4)]],device float* output [[buffer(5)]], \
-    constant Dispatch& p [[buffer(6)]],uint2 group [[threadgroup_position_in_grid]], \
+    device const float* q_gamma [[buffer(6)]],constant Dispatch& p [[buffer(7)]], \
+    uint2 group [[threadgroup_position_in_grid]], \
     uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float split[4*CrossPartial]; \
-    fused_cross<T>(q,arena,slots,state,selected,output,p,group,simd,lane,split); \
+    fused_cross<T>(q,arena,slots,state,selected,output,q_gamma,p,group,simd,lane,split); \
 }
 FUSED_CROSS(decode_cross_fused,float)
 FUSED_CROSS(decode_cross_fused_f16,half)
@@ -113,7 +117,7 @@ kernel void decode_cross_partial(device const float* q [[buffer(0)]],device cons
     const auto k=reinterpret_cast<device const float*>(arena+slots[slot].cross_key)+head*128;
     const auto v=reinterpret_cast<device const float*>(arena+slots[slot].cross_value)+head*128;
     float max_s=-INFINITY,mass=0,weighted[4]={};
-    full_cross_moments(q+stripe*128,k,v,stride,first,last,p.scale,lane,max_s,mass,weighted);
+    full_cross_moments(q+stripe*128,k,v,nullptr,0u,0.0f,stride,first,last,p.scale,lane,max_s,mass,weighted);
     if (parts==1) {
         if (lane==0) {dest[0]=max_s;dest[1]=mass;}
         for (uint i=0;i<4;++i) dest[2+lane+i*32]=weighted[i];
@@ -145,7 +149,7 @@ kernel void decode_cross_partial_exact(device const float* q [[buffer(0)]],devic
     const auto k=reinterpret_cast<device const float*>(arena+slots[slot].cross_key)+head*128;
     const auto v=reinterpret_cast<device const float*>(arena+slots[slot].cross_value)+head*128;
     float peak=-INFINITY,mass=0,weighted[4]={};
-    full_cross_moments(q+stripe*128,k,v,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
+    full_cross_moments(q+stripe*128,k,v,nullptr,0u,0.0f,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
     auto dest=partials+(stripe*4+partition)*CrossPartial;
     if (lane==0) {dest[0]=peak;dest[1]=mass;}
     for (uint i=0;i<4;++i) dest[2+lane+i*32]=weighted[i];

@@ -5,6 +5,14 @@ inline float rms_scale(device const float* x, uint width, float eps, uint lane) 
     for (uint i=lane;i<width;i+=32) s+=x[i]*x[i];
     return rsqrt(simd_sum(s)/float(width)+eps);
 }
+inline void rms_norm_head128(thread float (&q)[4], device const float* gamma, float eps, uint lane) {
+    float s=0;
+    #pragma unroll
+    for (uint i=0;i<4;++i) s+=q[i]*q[i];
+    const float scale=rsqrt(simd_sum(s)/128.0f+eps);
+    #pragma unroll
+    for (uint i=0;i<4;++i) q[i]=(q[i]*scale)*gamma[lane+32*i];
+}
 kernel void rms_rows(device const float* x [[buffer(0)]], device const float* gamma [[buffer(1)]],
     device float* y [[buffer(2)]], constant Dispatch& p [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
