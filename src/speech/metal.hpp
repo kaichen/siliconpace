@@ -59,7 +59,7 @@ struct Metal {
     Pipeline mv[3], mm[3], mmDirect[3], small[3];
     Pipeline norm, qkv, swiglu, gelu, silu, rope, causal, decode, acoustic, condition, euler, cls, upsample;
     Buffer zero;
-    bool dynamicCaching = false, directMM = false;
+    bool dynamicCaching = false, directMM = false, directLaneOk = false;
     double seconds = 0;
     Metal();
     Buffer make(size_t elements) const;

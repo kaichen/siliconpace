@@ -218,3 +218,31 @@ kernel void ming_decode(device const bfloat2 *q [[buffer(0)]],
     }
     y[head*32+lane] = bfloat2(value/mass);
 }
+
+// Runtime topology probe verifying simdgroup 8x8 element mapping assumed by
+// ming_mm_direct, ming_small, and ming_qkv before enabling those kernels.
+kernel void ming_probe_lane_map(device const float *f_in [[buffer(0)]],
+                                device const half *h_in [[buffer(1)]],
+                                device const float *a_in [[buffer(2)]],
+                                device const float *b_in [[buffer(3)]],
+                                device float2 *f_map [[buffer(4)]],
+                                device float2 *h_map [[buffer(5)]],
+                                device float *mma_out [[buffer(6)]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    simdgroup_float8x8 fm;
+    simdgroup_load(fm, f_in, 8);
+    f_map[lane] = float2(fm.thread_elements()[0], fm.thread_elements()[1]);
+    simdgroup_half8x8 hm;
+    simdgroup_load(hm, h_in, 8);
+    h_map[lane] = float2(float(hm.thread_elements()[0]), float(hm.thread_elements()[1]));
+    const uint row = (lane/4 & 4) + (lane/2 & 3);
+    const uint col = (lane/4 & 2)*2 + (lane%2)*2;
+    simdgroup_float8x8 a, b;
+    a.thread_elements()[0] = a_in[row*8 + col];
+    a.thread_elements()[1] = a_in[row*8 + col + 1];
+    b.thread_elements()[0] = b_in[row*8 + col];
+    b.thread_elements()[1] = b_in[row*8 + col + 1];
+    auto c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_multiply_accumulate(c, a, b, c);
+    simdgroup_store(c, mma_out, 8);
+}

@@ -51,7 +51,7 @@ std::string_view down_variant() {
     "head_tile_max_" #F, "head_tile_mma_" #F, "head_tile_mma8_" #F
 constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemv","gemv_batch",
     "enc_m1_direct_f16","enc_rms_packed","enc_gate_packed_q8_0",
-    "dec_mma8_direct_q8_0",
+    "dec_mma8_direct_q8_0","probe_simd_lane_map",
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
     "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","cross_pack",
     "embed_rows","kv_append","lm_head_partial","argmax_advance","slot_init",
@@ -237,6 +237,62 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if ([archive serializeToURL:tmp error:&error]) std::filesystem::rename(temp,path,ec);
         std::filesystem::remove(temp,ec);
     }
+    direct_lane_ok_=false;
+    const char* force_fail=std::getenv("SILICONPACE_FORCE_LANE_PROBE_FAIL");
+    if (!(force_fail && std::string_view(force_fail)=="1")) {
+        auto it=types_.find("probe_simd_lane_map");
+        if (it!=types_.end()) {
+            auto f_in=device.shared(64*sizeof(float)),h_in=device.shared(64*sizeof(_Float16));
+            auto a_in=device.shared(64*sizeof(_Float16)),b_in=device.shared(64*sizeof(_Float16));
+            auto f_map=device.shared(32*2*sizeof(float)),h_map=device.shared(32*2*sizeof(float));
+            auto mma_out=device.shared(64*sizeof(float));
+            auto* fp=static_cast<float*>(f_in.contents());
+            auto* hp=static_cast<_Float16*>(h_in.contents());
+            auto* ap=static_cast<_Float16*>(a_in.contents());
+            auto* bp=static_cast<_Float16*>(b_in.contents());
+            for (uint32_t i=0;i<64;++i) {
+                const uint32_t r=i/8,c=i%8;
+                fp[i]=float(i);
+                hp[i]=_Float16(i);
+                ap[i]=_Float16(float(r+1)*0.5f+float(c)*0.25f);
+                bp[i]=_Float16(float(c+1)*0.25f-float(r)*0.125f);
+            }
+            id<MTLCommandBuffer> cb=[device.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
+            [enc setComputePipelineState:it->second];
+            [enc setBuffer:f_in.object offset:0 atIndex:0];
+            [enc setBuffer:h_in.object offset:0 atIndex:1];
+            [enc setBuffer:a_in.object offset:0 atIndex:2];
+            [enc setBuffer:b_in.object offset:0 atIndex:3];
+            [enc setBuffer:f_map.object offset:0 atIndex:4];
+            [enc setBuffer:h_map.object offset:0 atIndex:5];
+            [enc setBuffer:mma_out.object offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            bool ok=(cb.status==MTLCommandBufferStatusCompleted);
+            if (ok) {
+                const auto* fm=static_cast<const float*>(f_map.contents());
+                const auto* hm=static_cast<const float*>(h_map.contents());
+                for (uint32_t lane=0;lane<32 && ok;++lane) {
+                    const uint32_t lrow=(lane/4 & 4)+(lane/2 & 3);
+                    const uint32_t lcol=(lane/4 & 2)*2+(lane%2)*2;
+                    const float e0=float(lrow*8+lcol),e1=float(lrow*8+lcol+1);
+                    if (fm[2*lane]!=e0 || fm[2*lane+1]!=e1 || hm[2*lane]!=e0 || hm[2*lane+1]!=e1) ok=false;
+                }
+                const auto* mo=static_cast<const float*>(mma_out.contents());
+                for (uint32_t r=0;r<8 && ok;++r) {
+                    for (uint32_t c=0;c<8 && ok;++c) {
+                        float expected=0;
+                        for (uint32_t k=0;k<8;++k) expected+=float(ap[r*8+k])*float(bp[k*8+c]);
+                        if (mo[r*8+c]!=expected) ok=false;
+                    }
+                }
+            }
+            direct_lane_ok_=ok;
+        }
+    }
     }
 }
 id<MTLComputePipelineState> Pipelines::get(std::string_view name) const {return types_.at(name);}
@@ -394,7 +450,7 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
             const auto grid=MTLSizeMake((out+63)/64,1,1);
             cmd.groups(first,{x,w,b,residual,y,b},grid,64,&p,sizeof(p));
             p.rows=rows-16;
-            auto tail=(type==WeightType::q8_0 && direct_dec8_enabled())
+            auto tail=(type==WeightType::q8_0 && direct_dec8_enabled() && cmd.direct_lane_ok())
                 ? std::string("dec_mma8_direct_q8_0") : projection_name("dec_mma8_",type);
             const size_t offset=size_t(16)*out*4,tail_bytes=size_t(rows-16)*out*4;
             auto add=(flags&2) ? residual.sub(offset,tail_bytes) : residual;
@@ -403,7 +459,7 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
             return;
         }
         const uint32_t tile=rows<=8 ? 8 : 16;
-        specialized=(tile==8 && type==WeightType::q8_0 && direct_dec8_enabled())
+        specialized=(tile==8 && type==WeightType::q8_0 && direct_dec8_enabled() && cmd.direct_lane_ok())
             ? std::string("dec_mma8_direct_q8_0")
             : projection_name(tile==8 ? "dec_mma8_" : "dec_mma_",type);
         const auto grid=MTLSizeMake((out+63)/64,(rows+tile-1)/tile,1);

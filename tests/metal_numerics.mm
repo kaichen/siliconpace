@@ -705,6 +705,123 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
     CHECK(std::memcmp(reference.contents(),result.contents(),result.bytes)==0);
 }
 
+void direct_and_nan_poison(const Device& d,const Pipelines& pipes) {
+    // Verify runtime lane probe and NaN-poisoned tail bounds for direct/wide kernels.
+    const char* force_fail=std::getenv("SILICONPACE_FORCE_LANE_PROBE_FAIL");
+    const bool expect_ok=!(force_fail && std::string_view(force_fail)=="1");
+    CHECK(pipes.direct_lane_ok()==expect_ok);
+    constexpr uint32_t in=256,out=128,canary_elems=64;
+    const uint32_t stride=row_bytes(WeightType::q8_0,in);
+    auto weights=d.shared(size_t(stride)*out);
+    auto* wdata=static_cast<std::byte*>(weights.contents());
+    for (size_t i=0;i<weights.bytes;i+=34) {
+        const _Float16 scale=0.002f;
+        std::memcpy(wdata+i,&scale,2);
+        for (size_t j=2;j<34;++j) wdata[i+j]=std::byte((i*3+j*7)%255);
+    }
+    constexpr uint32_t qnan=0x7fc00000u,canary=0xdeadu;
+    for (uint32_t rows:{3u,7u,8u}) {
+        std::vector<float> input(size_t(rows)*in);
+        for (size_t i=0;i<input.size();++i) input[i]=float(int(i%37)-18)*0.25f;
+        auto x=copy(d,input),res=copy(d,std::vector<float>(size_t(rows)*out,0.5f));
+        auto got=d.shared((size_t(rows)*out+canary_elems)*4),ref=d.shared(size_t(rows)*out*4);
+        auto* gp=static_cast<uint32_t*>(got.contents());
+        std::fill_n(gp,size_t(rows)*out,qnan);
+        std::fill_n(gp+size_t(rows)*out,canary_elems,canary);
+        Dispatch p{};
+        p.rows=rows;p.in_width=in;p.out_width=out;p.weight_stride=stride;p.flags=2;p.scale=1.0f;
+        Commands cmd(d,pipes);
+        cmd.groups("dec_mma8_q8_0",{x,weights,res,res,ref},MTLSizeMake(out/64,1,1),128,&p,sizeof(p));
+        cmd.groups("dec_mma8_direct_q8_0",{x,weights,res,res,got},MTLSizeMake(out/64,1,1),128,&p,sizeof(p));
+        cmd.finish();
+        const auto* gf=static_cast<const float*>(got.contents());
+        const auto* rf=static_cast<const float*>(ref.contents());
+        for (size_t i=0;i<size_t(rows)*out;++i) {
+            CHECK(std::isfinite(gf[i]));
+            near(gf[i],rf[i],1e-3f);
+        }
+        for (size_t i=0;i<canary_elems;++i) CHECK(gp[size_t(rows)*out+i]==canary);
+    }
+    // Check decode_down64_q8_0 tail rows (33, 63, 64) with NaN poisoning + canary.
+    {
+        constexpr uint32_t d_in=3072,d_out=1024;
+        const uint32_t d_stride=row_bytes(WeightType::q8_0,d_in);
+        auto dw=d.shared(size_t(d_stride)*d_out);
+        auto* dp=static_cast<std::byte*>(dw.contents());
+        for (size_t i=0;i<dw.bytes;i+=34) {
+            const _Float16 scale=0.001f;
+            std::memcpy(dp+i,&scale,2);
+            for (size_t j=2;j<34;++j) dp[i+j]=std::byte((i+j*5)%255);
+        }
+        for (uint32_t rows:{33u,63u,64u}) {
+            std::vector<float> input(size_t(rows)*d_in);
+            for (size_t i=0;i<input.size();++i) input[i]=float(int(i%29)-14)*0.1f;
+            auto x=copy(d,input),res=copy(d,std::vector<float>(size_t(rows)*d_out,0.25f));
+            auto got=d.shared((size_t(rows)*d_out+canary_elems)*4),ref=d.shared(size_t(rows)*d_out*4);
+            auto* gp=static_cast<uint32_t*>(got.contents());
+            std::fill_n(gp,size_t(rows)*d_out,qnan);
+            std::fill_n(gp+size_t(rows)*d_out,canary_elems,canary);
+            Dispatch p{};
+            p.rows=rows;p.in_width=d_in;p.out_width=d_out;p.weight_stride=d_stride;p.flags=10;p.scale=1.0f;
+            Commands cmd(d,pipes);
+            dense(cmd,x,dw,res,res,ref,rows,d_in,d_out,WeightType::q8_0,10,1,true);
+            cmd.groups("decode_down64_q8_0",{x,dw,res,res,got},MTLSizeMake(d_out/32,1,1),128,&p,sizeof(p));
+            cmd.finish();
+            const auto* gf=static_cast<const float*>(got.contents());
+            for (size_t i=0;i<size_t(rows)*d_out;++i) CHECK(std::isfinite(gf[i]));
+            CHECK(std::memcmp(got.contents(),ref.contents(),size_t(rows)*d_out*4)==0);
+            for (size_t i=0;i<canary_elems;++i) CHECK(gp[size_t(rows)*d_out+i]==canary);
+        }
+    }
+    // Check enc_gate_packed_q8_0 tail rows (33, 63) with NaN poisoning + canary.
+    {
+        constexpr uint32_t g_in=128,g_out=64,tiles=g_out/32;
+        const uint32_t g_stride=row_bytes(WeightType::q8_0,g_in);
+        auto gw=d.shared(size_t(g_stride)*g_out),uw=d.shared(size_t(g_stride)*g_out);
+        for (auto buf:{gw,uw}) {
+            auto* bp=static_cast<std::byte*>(buf.contents());
+            for (size_t i=0;i<buf.bytes;i+=34) {
+                const _Float16 scale=0.004f;
+                std::memcpy(bp+i,&scale,2);
+                for (size_t j=2;j<34;++j) bp[i+j]=std::byte((i+j*3)%255);
+            }
+        }
+        for (uint32_t rows:{33u,63u}) {
+            std::vector<float> hx(size_t(rows)*g_in);
+            for (size_t i=0;i<hx.size();++i) hx[i]=float(int(i%17)-8)*0.125f;
+            std::vector<_Float16> packed(size_t(rows)*g_in);
+            for (uint32_t base=0;base<g_in;base+=32)
+                for (uint32_t r=0;r<rows;++r)
+                    for (uint32_t l=0;l<32;++l)
+                        packed[size_t(base)*rows+r*32+l]=_Float16(hx[r*g_in+base+l]);
+            auto x=d.shared(packed.size()*sizeof(_Float16)),dummy=d.shared(g_out*4);
+            std::memcpy(x.contents(),packed.data(),packed.size()*sizeof(_Float16));
+            auto out_buf=d.shared((size_t(rows)*g_out+canary_elems)*4);
+            auto tmax_buf=d.shared((size_t(rows)*tiles+canary_elems)*4);
+            auto* op=static_cast<uint32_t*>(out_buf.contents());
+            auto* tp=static_cast<uint32_t*>(tmax_buf.contents());
+            std::fill_n(op,size_t(rows)*g_out,qnan);
+            std::fill_n(op+size_t(rows)*g_out,canary_elems,canary);
+            std::fill_n(tp,size_t(rows)*tiles,qnan);
+            std::fill_n(tp+size_t(rows)*tiles,canary_elems,canary);
+            Dispatch p{};
+            p.rows=rows;p.in_width=g_in;p.out_width=g_out;p.weight_stride=g_stride;p.flags=0;
+            Commands cmd(d,pipes);
+            cmd.groups("enc_gate_packed_q8_0",{x,gw,uw,dummy,dummy,out_buf,tmax_buf},
+                       MTLSizeMake(tiles,(rows+63)/64,1),256,&p,sizeof(p));
+            cmd.finish();
+            const auto* of=static_cast<const float*>(out_buf.contents());
+            const auto* tf=static_cast<const float*>(tmax_buf.contents());
+            for (size_t i=0;i<size_t(rows)*g_out;++i) CHECK(std::isfinite(of[i]));
+            for (size_t i=0;i<size_t(rows)*tiles;++i) CHECK(std::isfinite(tf[i]) && tf[i]>=0);
+            for (size_t i=0;i<canary_elems;++i) {
+                CHECK(op[size_t(rows)*g_out+i]==canary);
+                CHECK(tp[size_t(rows)*tiles+i]==canary);
+            }
+        }
+    }
+}
+
 }
 int main(int argc,char** argv) {
     @autoreleasepool {
@@ -732,6 +849,7 @@ int main(int argc,char** argv) {
         cache_quantization(d,pipes);
 #endif
         wide_down(d,pipes);
+        direct_and_nan_poison(d,pipes);
         projection_orientation(d,pipes);
         wide_fused_gate(d,pipes);
         packed_q8_gate(d,pipes);

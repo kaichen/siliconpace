@@ -172,6 +172,66 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
     cls = pipeline(@"ming_cls");
     upsample = pipeline(@"ming_upsample");
     zero = make(1024);
+    directLaneOk = false;
+    const char *forceFail = std::getenv("SILICONPACE_FORCE_LANE_PROBE_FAIL");
+    if (!(forceFail && std::string_view(forceFail) == "1")) {
+        auto probe = pipeline(@"ming_probe_lane_map");
+        auto fIn = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto hIn = [device newBufferWithLength:64 * sizeof(_Float16) options:MTLResourceStorageModeShared];
+        auto aIn = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto bIn = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto fMap = [device newBufferWithLength:32 * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto hMap = [device newBufferWithLength:32 * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto mmaOut = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
+        auto *fp = static_cast<float *>(fIn.contents);
+        auto *hp = static_cast<_Float16 *>(hIn.contents);
+        auto *ap = static_cast<float *>(aIn.contents);
+        auto *bp = static_cast<float *>(bIn.contents);
+        for (u32 i = 0; i < 64; ++i) {
+            u32 r = i / 8, c = i % 8;
+            fp[i] = float(i);
+            hp[i] = _Float16(i);
+            ap[i] = float(r + 1) * 0.5f + float(c) * 0.25f;
+            bp[i] = float(c + 1) * 0.25f - float(r) * 0.125f;
+        }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:probe];
+        [enc setBuffer:fIn offset:0 atIndex:0];
+        [enc setBuffer:hIn offset:0 atIndex:1];
+        [enc setBuffer:aIn offset:0 atIndex:2];
+        [enc setBuffer:bIn offset:0 atIndex:3];
+        [enc setBuffer:fMap offset:0 atIndex:4];
+        [enc setBuffer:hMap offset:0 atIndex:5];
+        [enc setBuffer:mmaOut offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        bool ok = (cb.status == MTLCommandBufferStatusCompleted);
+        if (ok) {
+            const auto *fm = static_cast<const float *>(fMap.contents);
+            const auto *hm = static_cast<const float *>(hMap.contents);
+            for (u32 lane = 0; lane < 32 && ok; ++lane) {
+                u32 row = (lane / 4 & 4) + (lane / 2 & 3);
+                u32 col = (lane / 4 & 2) * 2 + (lane % 2) * 2;
+                float e0 = float(row * 8 + col), e1 = float(row * 8 + col + 1);
+                if (fm[2 * lane] != e0 || fm[2 * lane + 1] != e1 ||
+                    hm[2 * lane] != e0 || hm[2 * lane + 1] != e1)
+                    ok = false;
+            }
+            const auto *mo = static_cast<const float *>(mmaOut.contents);
+            for (u32 r = 0; r < 8 && ok; ++r) {
+                for (u32 c = 0; c < 8 && ok; ++c) {
+                    float expected = 0;
+                    for (u32 k = 0; k < 8; ++k) expected += ap[r * 8 + k] * bp[k * 8 + c];
+                    if (mo[r * 8 + c] != expected) ok = false;
+                }
+            }
+        }
+        directLaneOk = ok;
+    }
+    if (!directLaneOk) directMM = false;
 }
 
 Buffer Metal::make(size_t elements) const {
@@ -200,7 +260,7 @@ void Metal::finish() {
 void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows, bool gelu) const {
     unsigned f = op.bits == 4 ? 0 : op.bits == 8 ? 1 : 2;
     bool vec = op.out < 8 || rows == 1 || (rows <= 4 && op.bits != 8);
-    bool thin = !vec && rows <= 24 && op.out % 8 == 0 && op.in % 32 == 0;
+    bool thin = directLaneOk && !vec && rows <= 24 && op.out % 8 == 0 && op.in % 32 == 0;
     u32 shift = op.weight.offset % 4;
     auto aligned = Buffer{op.weight.object, op.weight.offset - shift};
     Pipeline p = vec ? mv[f]
@@ -220,7 +280,7 @@ void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 row
 void Metal::acousticQKV(const Linear &q, const Linear &k, const Linear &v, const Buffer &input,
                         const Buffer &outQ, const Buffer &outK, const Buffer &outV, u32 rows) const {
     const u32 shift = q.weight.offset % 4;
-    if (q.bits != 8 || k.bits != 8 || v.bits != 8 || rows > 24 ||
+    if (!directLaneOk || q.bits != 8 || k.bits != 8 || v.bits != 8 || rows > 24 ||
         k.weight.offset % 4 != shift || v.weight.offset % 4 != shift) {
         linear(q, input, outQ, rows);
         linear(k, input, outK, rows);

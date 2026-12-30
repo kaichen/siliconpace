@@ -553,3 +553,30 @@ kernel void enc_pack_down_input(device const float* x [[buffer(0)]],device const
     const auto base=uint64_t(row)*p.in_width;
     for (uint i=tid;i<p.in_width;i+=128) packed[base+i]=half(x[base+i]/scale);
 }
+
+// Runtime topology probe verifying the exact simdgroup 8x8 element mapping
+// assumed by direct register-fed MMA kernels before enabling them.
+kernel void probe_simd_lane_map(device const float* f_in [[buffer(0)]],
+    device const half* h_in [[buffer(1)]],
+    device const half* a_in [[buffer(2)]],
+    device const half* b_in [[buffer(3)]],
+    device float2* f_map [[buffer(4)]],
+    device float2* h_map [[buffer(5)]],
+    device float* mma_out [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    simdgroup_float8x8 fm;
+    simdgroup_load(fm,f_in,8);
+    f_map[lane]=float2(fm.thread_elements()[0],fm.thread_elements()[1]);
+    simdgroup_half8x8 hm;
+    simdgroup_load(hm,h_in,8);
+    h_map[lane]=float2(float(hm.thread_elements()[0]),float(hm.thread_elements()[1]));
+    const uint lrow=(lane/4 & 4)+(lane/2 & 3),lcol=(lane/4 & 2)*2+(lane%2)*2;
+    simdgroup_half8x8 a,b;
+    a.thread_elements()[0]=a_in[lrow*8+lcol];
+    a.thread_elements()[1]=a_in[lrow*8+lcol+1];
+    b.thread_elements()[0]=b_in[lrow*8+lcol];
+    b.thread_elements()[1]=b_in[lrow*8+lcol+1];
+    auto c=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    simdgroup_multiply_accumulate(c,a,b,c);
+    simdgroup_store(c,mma_out,8);
+}
