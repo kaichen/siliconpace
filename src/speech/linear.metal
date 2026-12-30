@@ -23,6 +23,16 @@ inline bfloat ming_linear_result(float v, device const bfloat *bias, uint n, uin
     return (flags & 2) ? ming_gelu_bf(out) : out;
 }
 
+inline void ming_linear_store(device bfloat *y, uint idx, float v, device const bfloat *bias,
+                              uint n, uint flags) {
+    bfloat out = ming_linear_result(v, bias, n, flags);
+    if (flags & 4) {
+        float g = float(y[idx]);
+        out = bfloat((g / (1.0f + exp(-g))) * float(out));
+    }
+    y[idx] = out;
+}
+
 // MLX packs consecutive values from the least significant bits of a uint32.
 template<uint Bits>
 inline float4 ming_weight4(device const uchar *w, device const bfloat *scales,
@@ -73,7 +83,7 @@ kernel void ming_mv(MING_LINEAR_ARGS) {
     if (!lane) partial[sg] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!sg && !lane)
-        y[tile.y*p.N+n] = ming_linear_result((partial[0]+partial[1])+(partial[2]+partial[3]), bias, n, p.flags);
+        ming_linear_store(y, tile.y*p.N+n, (partial[0]+partial[1])+(partial[2]+partial[3]), bias, n, p.flags);
 }
 
 // Stage a 32x32 tile of each operand. Four SIMD groups each accumulate
@@ -127,7 +137,7 @@ kernel void ming_mm(MING_LINEAR_ARGS) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i=sg; i<32 && m+i<p.M; i+=4) {
         if (n+lane < p.N)
-            y[(m+i)*p.N+n+lane] = ming_linear_result(a[i*32+lane], bias, n+lane, p.flags);
+            ming_linear_store(y, (m+i)*p.N+n+lane, a[i*32+lane], bias, n+lane, p.flags);
     }
 }
 
@@ -197,8 +207,8 @@ kernel void ming_mm_direct(MING_LINEAR_ARGS) {
             #pragma unroll
             for (uint j=0; j<2; ++j) {
                 const uint cc = n+c+j*8+col;
-                if (cc < p.N) y[rr*p.N+cc] = ming_linear_result(acc[i][j].thread_elements()[0], bias, cc, p.flags);
-                if (cc+1 < p.N) y[rr*p.N+cc+1] = ming_linear_result(acc[i][j].thread_elements()[1], bias, cc+1, p.flags);
+                if (cc < p.N) ming_linear_store(y, rr*p.N+cc, acc[i][j].thread_elements()[0], bias, cc, p.flags);
+                if (cc+1 < p.N) ming_linear_store(y, rr*p.N+cc+1, acc[i][j].thread_elements()[1], bias, cc+1, p.flags);
             }
         }
     }
@@ -265,7 +275,7 @@ inline void ming_small_impl(device const bfloat *x, device const uchar *w,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i=sg*32+lane; i<p.M*8; i+=128) {
         float sum = (scratch[i]+scratch[i+256])+(scratch[i+512]+scratch[i+768]);
-        y[(i/8)*p.N+n+i%8] = ming_linear_result(sum, bias, n+i%8, p.flags);
+        ming_linear_store(y, (i/8)*p.N+n+i%8, sum, bias, n+i%8, p.flags);
     }
 }
 

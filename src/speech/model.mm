@@ -29,7 +29,7 @@ struct Mix { u32 left, right; float weight; };
 
 struct Scratch {
     u32 capacity = 0;
-    Buffer x, norm, q, k, v, attention, delta, a, b, positions;
+    Buffer x, norm, q, k, v, attention, delta, a, positions;
 
     void reserve(Metal &gpu, u32 rows) {
         if (rows <= capacity) return;
@@ -37,7 +37,6 @@ struct Scratch {
         for (Buffer *p : {&x, &norm, &q, &k, &v, &attention, &delta})
             *p = gpu.make(size * flowDim);
         a = gpu.make(size * ffDim);
-        b = gpu.make(size * ffDim);
         positions = gpu.make(size * sizeof(Position) / sizeof(BF));
         capacity = size;
     }
@@ -266,8 +265,7 @@ struct Model::Impl : Network {
             gpu.linear(l.out, s.attention, s.delta, rows);
             gpu.rms(s.x, l.after, s.norm, rows, textDim, s.delta);
             gpu.linear(l.gate, s.norm, s.a, rows);
-            gpu.linear(l.up, s.norm, s.b, rows);
-            gpu.run(gpu.swiglu, rows * ffDim, {s.a, s.b});
+            gpu.linear(l.up, s.norm, s.a, rows, Activation::swiglu);
             gpu.linear(l.down, s.a, s.delta, rows);
         }
         gpu.rms(s.x, net.final, output, rows, textDim, s.delta);
@@ -285,17 +283,17 @@ struct Model::Impl : Network {
                 gpu.launch(rows * flowDim / 2);
                 gpu.linear(l.out, s.attention, s.delta, rows);
                 gpu.rms(s.x, l.after, s.norm, rows, flowDim, s.delta);
-                gpu.linear(l.up, s.norm, s.a, rows, true);
+                gpu.linear(l.up, s.norm, s.a, rows, Activation::gelu);
                 gpu.linear(l.down, s.a, s.delta, rows);
             } else {
                 gpu.activate(gpu.acousticSelect, {s.q, s.k, s.v, flowPhase, s.attention});
                 gpu.arg(5, length);
                 gpu.arg(6, target);
                 gpu.launch(batch * flowDim / 2);
-                gpu.linear(l.out, s.attention, s.delta, batch, false, rows);
+                gpu.linear(l.out, s.attention, s.delta, batch, Activation::none, rows);
                 gpu.rms(s.x, l.after, s.norm, batch, flowDim, s.delta, length, target, true);
-                gpu.linear(l.up, s.norm, s.a, batch, true, rows);
-                gpu.linear(l.down, s.a, s.delta, batch, false, rows);
+                gpu.linear(l.up, s.norm, s.a, batch, Activation::gelu, rows);
+                gpu.linear(l.down, s.a, s.delta, batch, Activation::none, rows);
             }
         }
         gpu.rms(s.x, net.norm, s.norm, batch, flowDim, s.delta, length, target, true);

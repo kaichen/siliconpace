@@ -51,6 +51,8 @@ private:
     const Entry &entry(const std::string &name) const;
 };
 
+enum class Activation : u32 { none = 0, gelu = 2, swiglu = 4 };
+
 struct Metal {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -66,7 +68,7 @@ struct Metal {
     void begin();
     void finish();
     void linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows,
-                bool gelu = false, u32 refRows = 0) const;
+                Activation act = Activation::none, u32 refRows = 0) const;
     void acousticQKV(const Linear &q, const Linear &k, const Linear &v, const Buffer &input,
                      const Buffer &outQ, const Buffer &outK, const Buffer &outV, u32 rows) const;
     void activate(Pipeline p, std::initializer_list<Buffer> buffers) const {

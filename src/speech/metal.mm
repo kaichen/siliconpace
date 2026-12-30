@@ -259,7 +259,7 @@ void Metal::finish() {
 }
 
 void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows,
-                   bool gelu, u32 refRows) const {
+                   Activation act, u32 refRows) const {
     u32 refM = refRows ? refRows : rows;
     unsigned f = op.bits == 4 ? 0 : op.bits == 8 ? 1 : 2;
     bool vec = op.out < 8 || refM == 1 || (rows <= 4 && refM <= 4 && op.bits != 8);
@@ -272,7 +272,7 @@ void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 row
     activate(p, {
         x, aligned, op.scale.object ? op.scale : zero, op.offset.object ? op.offset : zero,
         op.bias.object ? op.bias : zero, out});
-    u32 flags = u32(op.bias.object != nil) | (gelu ? 2u : 0u);
+    u32 flags = u32(op.bias.object != nil) | u32(act);
     arg(6, std::array<u32,6>{rows, op.out, op.in, flags, shift, refM});
     auto groups = vec ? MTLSizeMake(op.out, rows, 1)
                 : thin ? MTLSizeMake(op.out / 8, 1, 1)

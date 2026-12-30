@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace {
+using ming::Activation;
 using ming::BF;
 using ming::Buffer;
 using ming::Linear;
@@ -104,9 +105,9 @@ int check_gelu_fusion(bool use_direct) {
                 std::fill_n(got.data(), size_t(rows) * out, kBfNan);
                 std::fill_n(got.data() + size_t(rows) * out, kCanaryElems, kBfCanary);
                 local.begin();
-                local.linear(op, x, ref, rows, false);
+                local.linear(op, x, ref, rows, Activation::none);
                 local.run(local.gelu, rows * out, {ref});
-                local.linear(op, x, got, rows, true);
+                local.linear(op, x, got, rows, Activation::gelu);
                 local.finish();
                 if (std::memcmp(ref.data(), got.data(), size_t(rows) * out * sizeof(BF)) != 0) {
                     std::fprintf(stderr, "GELU fusion mismatch: bits=%u bias=%d rows=%u direct=%d\n",
@@ -140,7 +141,7 @@ int check_small_and_qkv_boundaries() {
             std::fill_n(got.data(), size_t(rows) * out, kBfNan);
             std::fill_n(got.data() + size_t(rows) * out, kCanaryElems, kBfCanary);
             gpu.begin();
-            gpu.linear(op, x, got, rows, false);
+            gpu.linear(op, x, got, rows, Activation::none);
             gpu.finish();
             for (size_t i = 0; i < size_t(rows) * out; ++i) {
                 if (!std::isfinite(f32(got.data()[i]))) {
@@ -313,8 +314,8 @@ int check_short_select_and_refm() {
             std::fill_n(yPruned.data(), size_t(rc.pruned) * out, kBfNan);
             std::fill_n(yPruned.data() + size_t(rc.pruned) * out, kCanaryElems, kBfCanary);
             gpu.begin();
-            gpu.linear(op, x, yFull, rc.full, true, 0);
-            gpu.linear(op, x, yPruned, rc.pruned, true, rc.full);
+            gpu.linear(op, x, yFull, rc.full, Activation::gelu, 0);
+            gpu.linear(op, x, yPruned, rc.pruned, Activation::gelu, rc.full);
             gpu.finish();
             if (std::memcmp(yFull.data(), yPruned.data(), size_t(rc.pruned) * out * sizeof(BF)) != 0) {
                 std::fprintf(stderr, "refM isolation mismatch: bits=%u pruned=%u full=%u\n",
@@ -332,12 +333,63 @@ int check_short_select_and_refm() {
     }
     return 0;
 }
+
+int check_swiglu_fusion(bool use_direct) {
+    constexpr u32 in = 128, out = 64;
+    setenv("PACESPEECH_DIRECT_MM", use_direct ? "1" : "0", 1);
+    const char *force_fail = std::getenv("SILICONPACE_FORCE_LANE_PROBE_FAIL");
+    const bool expect_lane = !(force_fail && std::string_view(force_fail) == "1");
+    Metal local;
+    if (local.directLaneOk != expect_lane || local.directMM != (use_direct && expect_lane)) {
+        std::fprintf(stderr, "Unexpected direct state in SwiGLU test: lane=%d mm=%d\n",
+                     int(local.directLaneOk), int(local.directMM));
+        return 1;
+    }
+    std::vector<Buffer> keep;
+    for (u32 bits : {16u, 8u, 4u}) {
+        for (bool with_bias : {false, true}) {
+            Linear gate = make_linear(local, in, out, bits, with_bias, keep);
+            Linear up = make_linear(local, in, out, bits, with_bias, keep);
+            for (u32 rows : {1u, 6u, 24u, 32u}) {
+                Buffer x = local.make(size_t(rows) * in);
+                for (size_t i = 0; i < size_t(rows) * in; ++i)
+                    x.data()[i] = bf(next_float(-4.0f, 4.0f));
+                Buffer ref = local.make(size_t(rows) * out);
+                Buffer tmpUp = local.make(size_t(rows) * out);
+                Buffer got = local.make(size_t(rows) * out + kCanaryElems);
+                std::fill_n(got.data(), size_t(rows) * out, kBfNan);
+                std::fill_n(got.data() + size_t(rows) * out, kCanaryElems, kBfCanary);
+                local.begin();
+                local.linear(gate, x, ref, rows);
+                local.linear(up, x, tmpUp, rows);
+                local.run(local.swiglu, rows * out, {ref, tmpUp});
+                local.linear(gate, x, got, rows);
+                local.linear(up, x, got, rows, Activation::swiglu);
+                local.finish();
+                if (std::memcmp(ref.data(), got.data(), size_t(rows) * out * sizeof(BF)) != 0) {
+                    std::fprintf(stderr, "SwiGLU fusion mismatch: bits=%u bias=%d rows=%u direct=%d\n",
+                                 bits, int(with_bias), rows, int(use_direct));
+                    return 1;
+                }
+                for (u32 i = 0; i < kCanaryElems; ++i) {
+                    if (got.data()[size_t(rows) * out + i] != kBfCanary) {
+                        std::fprintf(stderr, "SwiGLU canary corrupted: rows=%u i=%u\n", rows, i);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
 } // namespace
 
 int main() {
     @autoreleasepool {
         if (check_gelu_fusion(true) != 0) return 1;
         if (check_gelu_fusion(false) != 0) return 1;
+        if (check_swiglu_fusion(true) != 0) return 1;
+        if (check_swiglu_fusion(false) != 0) return 1;
         if (check_small_and_qkv_boundaries() != 0) return 1;
         if (check_short_select_and_refm() != 0) return 1;
         unsetenv("PACESPEECH_DIRECT_MM");
