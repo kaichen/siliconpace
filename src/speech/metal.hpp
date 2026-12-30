@@ -57,7 +57,7 @@ struct Metal {
     id<MTLCommandBuffer> commands;
     id<MTLComputeCommandEncoder> encoder;
     Pipeline mv[3], mm[3], mmDirect[3], small[3];
-    Pipeline norm, qkv, swiglu, gelu, silu, rope, causal, decode, acoustic, condition, euler, cls, upsample;
+    Pipeline norm, qkv, swiglu, gelu, silu, rope, causal, decode, acoustic, acousticSelect, condition, euler, cls, upsample;
     Buffer zero;
     bool dynamicCaching = false, directMM = false, directLaneOk = false;
     double seconds = 0;
@@ -65,7 +65,8 @@ struct Metal {
     Buffer make(size_t elements) const;
     void begin();
     void finish();
-    void linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows, bool gelu = false) const;
+    void linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows,
+                bool gelu = false, u32 refRows = 0) const;
     void acousticQKV(const Linear &q, const Linear &k, const Linear &v, const Buffer &input,
                      const Buffer &outQ, const Buffer &outK, const Buffer &outV, u32 rows) const;
     void activate(Pipeline p, std::initializer_list<Buffer> buffers) const {
@@ -86,6 +87,6 @@ struct Metal {
         launch(threads);
     }
     void rms(const Buffer &x, const Buffer &weight, const Buffer &out, u32 rows, u32 width,
-             const Buffer &delta = {}, u32 stride = 1, u32 select = 0) const;
+             const Buffer &delta = {}, u32 stride = 1, u32 select = 0, bool compactDelta = false) const;
 };
 } // namespace ming

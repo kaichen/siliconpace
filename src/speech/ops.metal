@@ -22,7 +22,8 @@ kernel void ming_rms(device bfloat *x [[buffer(0)]],
         uint i = start + j;
         bfloat v = x[i];
         if (p.add) {
-            v = bfloat(float(v) + float(delta[i]));
+            uint d = (p.add == 2 ? row * p.width : start) + j;
+            v = bfloat(float(v) + float(delta[d]));
             x[i] = v;
         }
         values[j/128] = float(v);
@@ -134,6 +135,35 @@ kernel void ming_short(device const bfloat2 *q [[buffer(0)]],
     for (uint j = 0; j < length; ++j) {
         float w = exp(scores[j] - peak);
         value += w * float2(v[start+j*512]);
+        mass += w;
+    }
+    y[i] = bfloat2(value / mass);
+}
+
+// Last-layer acoustic attention: compute only the single selected token per batch item.
+kernel void ming_short_select(device const bfloat2 *q [[buffer(0)]],
+                              device const bfloat2 *k [[buffer(1)]],
+                              device const bfloat2 *v [[buffer(2)]],
+                              device const float2 *phase [[buffer(3)]],
+                              device bfloat2 *y [[buffer(4)]],
+                              constant uint &length [[buffer(5)]],
+                              constant uint &select [[buffer(6)]],
+                              uint i [[thread_position_in_grid]]) {
+    uint batch = i / 512;
+    uint offset = i % 512;
+    uint start = batch * length * 512 + offset;
+    float2 query = ming_rotate(float2(q[start + select * 512]), phase[select * 32 + i % 32]);
+    float scores[3], peak = -INFINITY;
+    for (uint j = 0; j < length; ++j) {
+        float2 key = ming_rotate(float2(k[start + j * 512]), phase[j * 32 + i % 32]);
+        scores[j] = simd_sum(dot(query, key)) * 0.125f;
+        peak = max(peak, scores[j]);
+    }
+    float mass = 0;
+    float2 value = 0;
+    for (uint j = 0; j < length; ++j) {
+        float w = exp(scores[j] - peak);
+        value += w * float2(v[start + j * 512]);
         mass += w;
     }
     y[i] = bfloat2(value / mass);

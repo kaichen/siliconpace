@@ -279,15 +279,26 @@ struct Model::Impl : Network {
             const auto &l = net.layers[i];
             gpu.rms(s.x, l.before, s.norm, rows, flowDim, i ? s.delta : Buffer{});
             gpu.acousticQKV(l.q, l.k, l.v, s.norm, s.q, s.k, s.v, rows);
-            gpu.activate(gpu.acoustic, {s.q, s.k, s.v, flowPhase, s.attention});
-            gpu.arg(5, length);
-            gpu.launch(rows * flowDim / 2);
-            gpu.linear(l.out, s.attention, s.delta, rows);
-            gpu.rms(s.x, l.after, s.norm, rows, flowDim, s.delta);
-            gpu.linear(l.up, s.norm, s.a, rows, true);
-            gpu.linear(l.down, s.a, s.delta, rows);
+            if (i + 1 < flowLayers) {
+                gpu.activate(gpu.acoustic, {s.q, s.k, s.v, flowPhase, s.attention});
+                gpu.arg(5, length);
+                gpu.launch(rows * flowDim / 2);
+                gpu.linear(l.out, s.attention, s.delta, rows);
+                gpu.rms(s.x, l.after, s.norm, rows, flowDim, s.delta);
+                gpu.linear(l.up, s.norm, s.a, rows, true);
+                gpu.linear(l.down, s.a, s.delta, rows);
+            } else {
+                gpu.activate(gpu.acousticSelect, {s.q, s.k, s.v, flowPhase, s.attention});
+                gpu.arg(5, length);
+                gpu.arg(6, target);
+                gpu.launch(batch * flowDim / 2);
+                gpu.linear(l.out, s.attention, s.delta, batch, false, rows);
+                gpu.rms(s.x, l.after, s.norm, batch, flowDim, s.delta, length, target, true);
+                gpu.linear(l.up, s.norm, s.a, batch, true, rows);
+                gpu.linear(l.down, s.a, s.delta, batch, false, rows);
+            }
         }
-        gpu.rms(s.x, net.norm, s.norm, batch, flowDim, s.delta, length, target);
+        gpu.rms(s.x, net.norm, s.norm, batch, flowDim, s.delta, length, target, true);
         gpu.linear(net.project, s.norm, out, batch);
     }
 

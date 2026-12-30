@@ -196,6 +196,142 @@ int check_small_and_qkv_boundaries() {
     }
     return 0;
 }
+
+int check_short_select_and_refm() {
+    setenv("PACESPEECH_DIRECT_MM", "1", 1);
+    Metal gpu;
+    constexpr u32 dim = 1024;
+    Buffer phase = gpu.make(3 * 32 * 4);
+    auto *pp = phase.data<float>();
+    for (u32 i = 0; i < 3; ++i) {
+        for (u32 j = 0; j < 32; ++j) {
+            float theta = float(i) * std::exp(-float(j) * std::log(10000.0f) / 32.0f);
+            *pp++ = std::cos(theta);
+            *pp++ = std::sin(theta);
+        }
+    }
+    struct Case { u32 batch, length, select; };
+    for (Case c : {Case{1,2,0}, Case{2,2,0}, Case{4,2,0}, Case{2,3,2}, Case{4,3,2}, Case{8,3,2}}) {
+        u32 rows = c.batch * c.length;
+        Buffer q = gpu.make(size_t(rows) * dim);
+        Buffer k = gpu.make(size_t(rows) * dim);
+        Buffer v = gpu.make(size_t(rows) * dim);
+        for (size_t i = 0; i < size_t(rows) * dim; ++i) {
+            q.data()[i] = bf(next_float(-1.5f, 1.5f));
+            k.data()[i] = bf(next_float(-1.5f, 1.5f));
+            v.data()[i] = bf(next_float(-1.5f, 1.5f));
+        }
+        Buffer ref = gpu.make(size_t(rows) * dim);
+        Buffer got = gpu.make(size_t(c.batch) * dim + kCanaryElems);
+        std::fill_n(got.data(), size_t(c.batch) * dim, kBfNan);
+        std::fill_n(got.data() + size_t(c.batch) * dim, kCanaryElems, kBfCanary);
+        gpu.begin();
+        gpu.activate(gpu.acoustic, {q, k, v, phase, ref});
+        gpu.arg(5, c.length);
+        gpu.launch(rows * dim / 2);
+        gpu.activate(gpu.acousticSelect, {q, k, v, phase, got});
+        gpu.arg(5, c.length);
+        gpu.arg(6, c.select);
+        gpu.launch(c.batch * dim / 2);
+        gpu.finish();
+        for (u32 b = 0; b < c.batch; ++b) {
+            const BF *r = ref.data() + size_t(b * c.length + c.select) * dim;
+            const BF *g = got.data() + size_t(b) * dim;
+            if (std::memcmp(r, g, dim * sizeof(BF)) != 0) {
+                std::fprintf(stderr, "ming_short_select mismatch: batch=%u len=%u sel=%u b=%u\n",
+                             c.batch, c.length, c.select, b);
+                return 1;
+            }
+        }
+        for (u32 i = 0; i < kCanaryElems; ++i) {
+            if (got.data()[size_t(c.batch) * dim + i] != kBfCanary) {
+                std::fprintf(stderr, "ming_short_select canary corrupted: batch=%u len=%u i=%u\n",
+                             c.batch, c.length, i);
+                return 1;
+            }
+        }
+        // Check compactDelta RMS (p.add == 2) matches full-stride RMS slice (p.add == 1).
+        Buffer xRef = gpu.make(size_t(rows) * dim);
+        Buffer xGot = gpu.make(size_t(rows) * dim);
+        Buffer dFull = gpu.make(size_t(rows) * dim);
+        Buffer dCompact = gpu.make(size_t(c.batch) * dim);
+        Buffer weight = gpu.make(dim);
+        for (size_t i = 0; i < size_t(rows) * dim; ++i) {
+            BF xv = bf(next_float(-2.0f, 2.0f));
+            xRef.data()[i] = xv;
+            xGot.data()[i] = xv;
+            dFull.data()[i] = bf(next_float(-0.5f, 0.5f));
+        }
+        for (u32 b = 0; b < c.batch; ++b) {
+            std::memcpy(dCompact.data() + size_t(b) * dim,
+                        dFull.data() + size_t(b * c.length + c.select) * dim,
+                        dim * sizeof(BF));
+        }
+        for (u32 j = 0; j < dim; ++j) weight.data()[j] = bf(next_float(0.5f, 1.5f));
+        Buffer yRef = gpu.make(size_t(c.batch) * dim);
+        Buffer yGot = gpu.make(size_t(c.batch) * dim + kCanaryElems);
+        std::fill_n(yGot.data(), size_t(c.batch) * dim, kBfNan);
+        std::fill_n(yGot.data() + size_t(c.batch) * dim, kCanaryElems, kBfCanary);
+        gpu.begin();
+        gpu.rms(xRef, weight, yRef, c.batch, dim, dFull, c.length, c.select, false);
+        gpu.rms(xGot, weight, yGot, c.batch, dim, dCompact, c.length, c.select, true);
+        gpu.finish();
+        if (std::memcmp(yRef.data(), yGot.data(), size_t(c.batch) * dim * sizeof(BF)) != 0) {
+            std::fprintf(stderr, "compactDelta RMS output mismatch: batch=%u len=%u sel=%u\n",
+                         c.batch, c.length, c.select);
+            return 1;
+        }
+        for (u32 b = 0; b < c.batch; ++b) {
+            size_t off = size_t(b * c.length + c.select) * dim;
+            if (std::memcmp(xRef.data() + off, xGot.data() + off, dim * sizeof(BF)) != 0) {
+                std::fprintf(stderr, "compactDelta RMS x-update mismatch: batch=%u len=%u sel=%u b=%u\n",
+                             c.batch, c.length, c.select, b);
+                return 1;
+            }
+        }
+        for (u32 i = 0; i < kCanaryElems; ++i) {
+            if (yGot.data()[size_t(c.batch) * dim + i] != kBfCanary) {
+                std::fprintf(stderr, "compactDelta RMS canary corrupted: i=%u\n", i);
+                return 1;
+            }
+        }
+    }
+
+    // Check refM rounding isolation: pruned rows (6/8 from 18/24, and 2 from 6) must match
+    // the corresponding slice of the unpruned call bit-for-bit.
+    std::vector<Buffer> keep;
+    constexpr u32 in = 128, out = 64;
+    struct RefCase { u32 pruned, full; };
+    for (u32 bits : {16u, 8u, 4u}) {
+        Linear op = make_linear(gpu, in, out, bits, true, keep);
+        for (RefCase rc : {RefCase{1, 2}, RefCase{2, 6}, RefCase{6, 18}, RefCase{8, 24}}) {
+            Buffer x = gpu.make(size_t(rc.full) * in);
+            for (size_t i = 0; i < size_t(rc.full) * in; ++i)
+                x.data()[i] = bf(next_float(-2.0f, 2.0f));
+            Buffer yFull = gpu.make(size_t(rc.full) * out);
+            Buffer yPruned = gpu.make(size_t(rc.pruned) * out + kCanaryElems);
+            std::fill_n(yPruned.data(), size_t(rc.pruned) * out, kBfNan);
+            std::fill_n(yPruned.data() + size_t(rc.pruned) * out, kCanaryElems, kBfCanary);
+            gpu.begin();
+            gpu.linear(op, x, yFull, rc.full, true, 0);
+            gpu.linear(op, x, yPruned, rc.pruned, true, rc.full);
+            gpu.finish();
+            if (std::memcmp(yFull.data(), yPruned.data(), size_t(rc.pruned) * out * sizeof(BF)) != 0) {
+                std::fprintf(stderr, "refM isolation mismatch: bits=%u pruned=%u full=%u\n",
+                             bits, rc.pruned, rc.full);
+                return 1;
+            }
+            for (u32 i = 0; i < kCanaryElems; ++i) {
+                if (yPruned.data()[size_t(rc.pruned) * out + i] != kBfCanary) {
+                    std::fprintf(stderr, "refM canary corrupted: bits=%u pruned=%u i=%u\n",
+                                 bits, rc.pruned, i);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
 } // namespace
 
 int main() {
@@ -203,6 +339,7 @@ int main() {
         if (check_gelu_fusion(true) != 0) return 1;
         if (check_gelu_fusion(false) != 0) return 1;
         if (check_small_and_qkv_boundaries() != 0) return 1;
+        if (check_short_select_and_refm() != 0) return 1;
         unsetenv("PACESPEECH_DIRECT_MM");
         std::printf("speech_metal_numerics: OK\n");
         return 0;

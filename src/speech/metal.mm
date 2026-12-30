@@ -167,6 +167,7 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
     causal = pipeline(@"ming_causal");
     decode = pipeline(@"ming_decode");
     acoustic = pipeline(@"ming_short");
+    acousticSelect = pipeline(@"ming_short_select");
     condition = pipeline(@"ming_condition");
     euler = pipeline(@"ming_euler");
     cls = pipeline(@"ming_cls");
@@ -257,9 +258,11 @@ void Metal::finish() {
     if (error) throw std::runtime_error(describe(error));
 }
 
-void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows, bool gelu) const {
+void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 rows,
+                   bool gelu, u32 refRows) const {
+    u32 refM = refRows ? refRows : rows;
     unsigned f = op.bits == 4 ? 0 : op.bits == 8 ? 1 : 2;
-    bool vec = op.out < 8 || rows == 1 || (rows <= 4 && op.bits != 8);
+    bool vec = op.out < 8 || refM == 1 || (rows <= 4 && refM <= 4 && op.bits != 8);
     bool thin = directLaneOk && !vec && rows <= 24 && op.out % 8 == 0 && op.in % 32 == 0;
     u32 shift = op.weight.offset % 4;
     auto aligned = Buffer{op.weight.object, op.weight.offset - shift};
@@ -270,7 +273,7 @@ void Metal::linear(const Linear &op, const Buffer &x, const Buffer &out, u32 row
         x, aligned, op.scale.object ? op.scale : zero, op.offset.object ? op.offset : zero,
         op.bias.object ? op.bias : zero, out});
     u32 flags = u32(op.bias.object != nil) | (gelu ? 2u : 0u);
-    arg(6, std::array<u32,5>{rows, op.out, op.in, flags, shift});
+    arg(6, std::array<u32,6>{rows, op.out, op.in, flags, shift, refM});
     auto groups = vec ? MTLSizeMake(op.out, rows, 1)
                 : thin ? MTLSizeMake(op.out / 8, 1, 1)
                        : MTLSizeMake((op.out + 31) / 32, (rows + 31) / 32, 1);
@@ -291,15 +294,16 @@ void Metal::acousticQKV(const Linear &q, const Linear &k, const Linear &v, const
     activate(qkv, {input, base(q), q.scale, q.offset, q.bias, outQ,
                           base(k), k.scale, k.offset, k.bias, outK,
                           base(v), v.scale, v.offset, v.bias, outV});
-    arg(16, std::array<u32,5>{rows, q.out, q.in, 1, shift});
+    arg(16, std::array<u32,6>{rows, q.out, q.in, 1, shift, rows});
     [encoder dispatchThreadgroups:MTLSizeMake(q.out / 8, 3, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void Metal::rms(const Buffer &x, const Buffer &weight, const Buffer &out, u32 rows, u32 width,
-                const Buffer &delta, u32 stride, u32 select) const {
+                const Buffer &delta, u32 stride, u32 select, bool compactDelta) const {
     activate(norm, {x, delta.object ? delta : zero, weight, out});
-    arg(4, std::array<u32,4>{width, u32(delta.object != nil), stride, select});
+    u32 add = delta.object ? (compactDelta ? 2u : 1u) : 0u;
+    arg(4, std::array<u32,4>{width, add, stride, select});
     launch(rows * 128, 128);
 }
 } // namespace ming

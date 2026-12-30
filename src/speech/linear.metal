@@ -2,7 +2,7 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-struct ming_linear_params { uint M, N, K, flags, shift; };
+struct ming_linear_params { uint M, N, K, flags, shift, refM; };
 
 #define MING_LINEAR_ARGS \
     device const bfloat *x [[buffer(0)]], device const uchar *w [[buffer(1)]], \
@@ -42,7 +42,7 @@ inline float4 ming_weight4(device const uchar *w, device const bfloat *scales,
 // Reproduce the reference QMV/QMM transition for Ming's projection sizes.
 // The larger matrix path rounds unpacked weights to BF16 before the dot product.
 inline bool ming_round_weight(constant ming_linear_params &p) {
-    return p.M > (max(p.N, p.K) >= 4096 ? 16 : 13);
+    return p.refM > (max(p.N, p.K) >= 4096 ? 16 : 13);
 }
 
 template<uint Bits>
@@ -275,12 +275,19 @@ inline void ming_short_mm(device const bfloat *x, device const uchar *w, device 
                            constant ming_linear_params &p, uint group, uint sg, uint lane,
                            threadgroup float *scratch) {
     #define MING_SMALL_CALL(B,R) ming_small_impl<Bits,B,R>(x,w,scales,offsets,bias,y,p,group*8,sg,lane,scratch)
-    // Keep BF16 rounding out of the short quantized loop without changing the 14..16-row crossover.
-    if (p.M<=8) MING_SMALL_CALL(1,false);
-    else if (p.M<=16) {
-        if (Bits != 16 && ming_round_weight(p)) MING_SMALL_CALL(2,true);
+    // Keep BF16 rounding consistent with the unpruned sequence batch (p.refM)
+    // so last-layer single-token pruning does not flip the 14..16-row crossover.
+    const bool round = Bits != 16 && ming_round_weight(p);
+    if (p.M <= 8) {
+        if (round) MING_SMALL_CALL(1,true);
+        else MING_SMALL_CALL(1,false);
+    } else if (p.M <= 16) {
+        if (round) MING_SMALL_CALL(2,true);
         else MING_SMALL_CALL(2,false);
-    } else MING_SMALL_CALL(3,true);
+    } else {
+        if (round) MING_SMALL_CALL(3,true);
+        else MING_SMALL_CALL(3,false);
+    }
     #undef MING_SMALL_CALL
 }
 
