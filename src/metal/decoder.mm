@@ -8,8 +8,10 @@
 #include <stdexcept>
 
 namespace flash {
-Decoder::Decoder(const Device& d,const Pipelines& p,const Cohere& m,const Weights& w,bool materialize_logits,KvMode mode)
-    : device_(d),pipes_(p),m_(m),w_(w),materialize_logits_(materialize_logits),mode_(mode) {
+Decoder::Decoder(const Device& d,const Pipelines& p,const Cohere& m,const Weights& w,
+                 bool materialize_logits,KvMode mode,bool disable_fast_decode)
+    : device_(d),pipes_(p),m_(m),w_(w),materialize_logits_(materialize_logits),
+      mode_(mode),disable_fast_decode_(disable_fast_decode) {
     if (m.d==1280) if (const auto* path=app_env("FULL_DECODE_TRACE");path && *path) {
         decision_trace_.open(path);
         if (!decision_trace_) throw std::runtime_error("cannot open Full decoder decision trace");
@@ -152,9 +154,21 @@ std::vector<float> Decoder::diagnostic_logits(Arena& arena,const CrossCache& cac
     arena.rewind(mark);
     return logits;
 }
+std::vector<float> Decoder::diagnostic_step_logits(Arena& arena,const CrossCache& cache,
+                                                   std::span<const uint32_t> prefix) const {
+    const auto mark=arena.mark();
+    const size_t slot_count=mode_==KvMode::b4 ? 4 : mode_==KvMode::b8 ? 8 : (pipes_.full_production() ? 2 : 1);
+    std::vector<CrossCache> slots(slot_count);
+    slots.front()=cache;
+    std::vector<float> logits(m_.vocab);
+    run_stream(arena,slots,prefix,1,2,[](auto){return 1;},[](uint32_t,DecodeResult){},{},{},logits);
+    arena.rewind(mark);
+    return logits;
+}
 void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<const uint32_t> prompt,
                          uint32_t k_step,uint32_t max_new_tokens,const Refill& refill,const Complete& complete,
-                         std::span<float> prefill_logits,const GpuWindow& observe_gpu) const {
+                         std::span<float> prefill_logits,const GpuWindow& observe_gpu,
+                         std::span<float> first_gen_logits) const {
     const uint32_t context=std::min(m_.max_ctx,m_.max_length);
     const uint32_t batch=uint32_t(cross.size());
     if (!batch || batch>(pipes_.adaptive() ? 64u : 32u) || prompt.empty() || prompt.size()>=context || k_step<1 || k_step>16)
@@ -162,7 +176,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
     const uint32_t pre=uint32_t(prompt.size());
     const auto limit=max_new_tokens ? std::min(context-pre,max_new_tokens) : context-pre;
     const bool bounded=paged();
-    const bool materialize=materialize_logits_ || !prefill_logits.empty();
+    const bool materialize=materialize_logits_ || !prefill_logits.empty() || !first_gen_logits.empty();
     if (bounded && (!arena.unified() || m_.a!=128 || m_.q_heads!=2*m_.kv_heads || (batch!=4 && batch!=8)))
         throw std::runtime_error("paged KV requires the Nano B4 or B8 unified arena");
     const auto self_bytes=size_t(pre+limit)*m_.kv*sizeof(uint16_t);
@@ -207,8 +221,8 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
     };
     const bool full=!bounded && m_.d==1280 && m_.a==128 && m_.q_heads==2*m_.kv_heads;
     const bool production=batch>1 && pipes_.full_production();
-    const bool paired_self=full && full_paired_self(production) && !materialize;
-    const auto cross_splits=full && !materialize ? full_cross_splits(production) : 1;
+    const bool paired_self=full && full_paired_self(production) && !disable_fast_decode_;
+    const auto cross_splits=full && !disable_fast_decode_ ? full_cross_splits(production) : 1;
     const bool cross_exact=cross_splits==2 && full_cross_exact();
     const bool fused_cross=cross_splits==2 && !cross_exact && pipes_.full_decode()==FullDecodeRoute::split &&
         m_.decoder.front().ff.down.tensor->type==WeightType::q8_0;
@@ -226,7 +240,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
     auto step=[&](Commands& cmd,const Work& scratch,uint32_t slots,bool prefill) {
         const auto& [x,h,q,k,v,gate,up,head_output,cross_partial]=scratch;
         const uint32_t tokens=prefill ? pre : 1,rows=slots*tokens;
-        const bool fast_decode=!materialize && (bounded || (full && pipes_.full_decode()!=FullDecodeRoute::control && !prefill));
+        const bool fast_decode=!disable_fast_decode_ && (bounded || (full && pipes_.full_decode()!=FullDecodeRoute::control && !prefill));
         Dispatch p{};
         p.rows=rows;p.type=uint32_t(m_.emb.tensor->type);p.in_width=m_.e;
         p.weight_stride=row_bytes(m_.emb.tensor->type,m_.e);p.flags=prefill;p.origin=tokens;
@@ -346,7 +360,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         @autoreleasepool {
             free.clear();
             for (uint32_t slot=0;slot<batch;++slot) if (!live[slot]) free.push_back(slot);
-            const bool trace_refill=!admissions.empty() && prefill_logits.empty() && !free.empty();
+            const bool trace_refill=!admissions.empty() && prefill_logits.empty() && first_gen_logits.empty() && !free.empty();
             const auto refill_start=trace_refill ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto admitted=free.empty() ? 0 : refill(free);
             const auto refill_us=trace_refill && admitted ?
@@ -376,12 +390,21 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
                 if (observe_gpu) observe_gpu(submitted,std::chrono::steady_clock::now());
                 sample_residency();
                 if (!prefill_logits.empty()) {
-                    if (admitted!=1 || prefill_logits.size()!=m_.vocab || state[free.front()].stopped==3)
-                        throw std::runtime_error("invalid forced-prefix logit capture");
-                    std::memcpy(prefill_logits.data(),scratch.head.contents(),prefill_logits.size_bytes());
-                    release_pages(free.front());
+                    const auto slot=free.front();
+                    const bool bad=(admitted!=1 || prefill_logits.size()!=m_.vocab || state[slot].stopped==3);
+                    if (!bad) std::memcpy(prefill_logits.data(),scratch.head.contents(),prefill_logits.size_bytes());
+                    release_pages(slot);
                     arena.rewind(mark);
+                    if (bad) throw std::runtime_error("invalid forced-prefix logit capture");
                     return;
+                }
+                if (!first_gen_logits.empty()) {
+                    const auto slot=free.front();
+                    if (admitted!=1 || first_gen_logits.size()!=m_.vocab || state[slot].stopped || limit<2) {
+                        release_pages(slot);
+                        arena.rewind(mark);
+                        throw std::runtime_error("invalid generation-step logit capture setup");
+                    }
                 }
                 arena.rewind(mark);
             }
@@ -416,13 +439,22 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             const double wave_start=gpu_ms;
             for (uint32_t first=0;first<wave;) {
                 auto* pace=pipes_.pacing();
-                const uint32_t stride=pace ? pace->decode_slice(wave-first,active.size()) : wave;
+                const uint32_t stride=!first_gen_logits.empty() ? 1u : (pace ? pace->decode_slice(wave-first,active.size()) : wave);
                 Commands cmd(device_,pipes_,active.size()==batch && wave==k_step ? "generation_full" : "generation_partial");
                 for (uint32_t j=0;j<stride;++j) step(cmd,scratch,uint32_t(active.size()),false);
                 first+=stride;
                 const auto submitted=std::chrono::steady_clock::now();
                 gpu_ms+=cmd.finish(AnePacing::Stage::decode);
                 if (observe_gpu) observe_gpu(submitted,std::chrono::steady_clock::now());
+                if (!first_gen_logits.empty()) {
+                    const auto slot=active.front();
+                    const bool bad=(active.size()!=1 || state[slot].stopped==3);
+                    if (!bad) std::memcpy(first_gen_logits.data(),scratch.head.contents(),first_gen_logits.size_bytes());
+                    release_pages(slot);
+                    arena.rewind(mark);
+                    if (bad) throw std::runtime_error("invalid generation-step logit capture");
+                    return;
+                }
             }
             sample_residency();
             arena.rewind(mark);

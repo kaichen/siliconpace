@@ -20,7 +20,7 @@ struct DecodeResult {
 class Decoder {
 public:
     Decoder(const Device& device,const Pipelines& pipes,const Cohere& model,const Weights& weights,
-            bool materialize_logits=false,KvMode mode=KvMode::f32);
+            bool materialize_logits=false,KvMode mode=KvMode::f32,bool disable_fast_decode=false);
     CrossCache allocate_cross(Arena& arena,uint32_t frames) const;
     double prepare(Arena& arena,Buffer encoded,const CrossCache& cache) const;
     DecodeResult run(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prompt,
@@ -32,8 +32,10 @@ public:
     using GpuWindow=std::function<void(std::chrono::steady_clock::time_point,std::chrono::steady_clock::time_point)>;
     void run_stream(Arena& arena,std::span<CrossCache> caches,std::span<const uint32_t> prompt,
                     uint32_t k_step,uint32_t max_new_tokens,const Refill& refill,const Complete& complete,
-                    std::span<float> prefill_logits={},const GpuWindow& observe_gpu={}) const;
+                    std::span<float> prefill_logits={},const GpuWindow& observe_gpu={},
+                    std::span<float> first_gen_logits={}) const;
     std::vector<float> diagnostic_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const;
+    std::vector<float> diagnostic_step_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const;
     double prepare_batch(Arena& scratch,Buffer encoded,std::span<const CrossCache* const> caches,Buffer persistent) const;
     size_t cross_bytes(uint32_t frames) const;
     double prepare_bounded(Arena& arena,Buffer encoded,std::span<const Seq> sequences,std::span<const CrossCache> caches) const;
@@ -46,6 +48,7 @@ private:
     const Weights& w_;
     bool materialize_logits_;
     KvMode mode_;
+    bool disable_fast_decode_;
     mutable std::ofstream decision_trace_;
     mutable uint64_t next_admission_=0;
 };

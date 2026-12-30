@@ -179,7 +179,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const uint32_t enc_limit=std::min({c.enc_batch,batch_limit,bounded ? 4u : 16u});
         const auto kv_mode=bounded ? (c.nano_arena==4 ? KvMode::b4 : KvMode::b8) :
             pipes.default_q8_decode() && batch_limit>1 && !c.bench_families ? KvMode::f16 : KvMode::f32;
-        Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode);
+        Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode,c.materialize_logits);
         const auto cross_max=decoder.cross_bytes(Encoder::time_rows(model.clip*model.rate/model.hop));
         const auto self_max=size_t(model.decoder.size())*std::min(model.max_ctx,model.max_length)*model.kv*4;
         const size_t capacity=bounded ? 38'000'000 : compact ? std::max<size_t>(24'000'000,cross_max+self_max+1'250'000) :

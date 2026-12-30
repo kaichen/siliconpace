@@ -1,6 +1,7 @@
 #include "audio/mel.hpp"
 #include "audio/chunker.hpp"
 #include "audio/pcm.hpp"
+#include "bench/counters.hpp"
 #include "metal/decoder.hpp"
 #include "metal/encoder.hpp"
 #include "model/tokenizer.hpp"
@@ -14,6 +15,82 @@ namespace {
 uint32_t winner(const std::vector<float>& logits) {
     CHECK(std::ranges::all_of(logits,[](float x){return std::isfinite(x);}));
     return uint32_t(std::max_element(logits.begin(),logits.end())-logits.begin());
+}
+struct Top2 { uint32_t id1=0,id2=0; float v1=-INFINITY,v2=-INFINITY; };
+Top2 top2(const std::vector<float>& logits) {
+    CHECK(logits.size()>=2 && std::ranges::all_of(logits,[](float x){return std::isfinite(x);}));
+    Top2 t;
+    for (uint32_t i=0;i<uint32_t(logits.size());++i) {
+        const float v=logits[i];
+        if (v>t.v1) { t.v2=t.v1;t.id2=t.id1;t.v1=v;t.id1=i; }
+        else if (v>t.v2) { t.v2=v;t.id2=i; }
+    }
+    return t;
+}
+void compare_fast_logits(const char* label,const std::vector<float>& ref,const std::vector<float>& fast,float max_tol) {
+    CHECK(ref.size()==fast.size());
+    const auto rt=top2(ref),ft=top2(fast);
+    double sq=0,max_abs=0;
+    for (size_t i=0;i<ref.size();++i) {
+        const double d=double(fast[i])-double(ref[i]);
+        sq+=d*d;
+        max_abs=std::max(max_abs,std::abs(d));
+    }
+    const double rms=std::sqrt(sq/ref.size());
+    std::cout<<label
+             <<" | ref top1=("<<rt.id1<<','<<rt.v1<<") top2=("<<rt.id2<<','<<rt.v2<<") margin="<<(rt.v1-rt.v2)
+             <<" | fast top1=("<<ft.id1<<','<<ft.v1<<") top2=("<<ft.id2<<','<<ft.v2<<") margin="<<(ft.v1-ft.v2)
+             <<" | rms_delta="<<rms<<" max_abs_delta="<<max_abs<<'\n';
+    if (rt.id1!=ft.id1)
+        std::cout<<"  FIRST DIVERGENCE in "<<label<<": ref="<<rt.id1<<" fast="<<ft.id1
+                 <<" ref_margin="<<(rt.v1-rt.v2)<<" max_abs_delta="<<max_abs<<'\n';
+    CHECK(max_abs<=max_tol);
+}
+void fast_decode_logits_parity(const Device& device,const std::filesystem::path& cache,
+                               const std::filesystem::path& audio) {
+    const auto full_path=root/"models/cohere-transcribe-2-q8_0.gguf";
+    if (!std::filesystem::exists(full_path)) return;
+    const Cohere model(full_path);
+    const Weights weights(device,model.gguf);
+    const Tokenizer tokenizer(model.gguf,model.vocab);
+    const auto prefix=tokenizer.prompt("zh","verbatim");
+    Pipelines pipes(device,cache,&model,0,true,true);
+    PcmReader pcm(audio);
+    std::vector<int16_t> samples(64000);
+    CHECK(pcm.read(samples)==samples.size());
+    const auto frames=uint32_t(samples.size()/model.hop),rows=Encoder::time_rows(frames);
+    Arena arena(device,64'000'000);
+    Encoder encoder(device,pipes,model,weights,true);
+    Decoder ref_dec(device,pipes,model,weights,true,KvMode::f32,true);
+    Decoder fast_dec(device,pipes,model,weights,true,KvMode::f32,false);
+    const auto cross=ref_dec.allocate_cross(arena,rows);
+    const auto keep=arena.mark();
+    auto x=arena.floats(size_t(rows)*model.d);
+    const auto mark=arena.mark();
+    auto m=arena.floats(size_t(frames)*model.mels);
+    Mel mel(model);
+    mel.compute(samples,{static_cast<float*>(m.contents()),size_t(frames)*model.mels});
+    encoder.run(arena,m,x,frames,mark);
+    ref_dec.prepare(arena,x,cross);
+    arena.rewind(keep);
+    std::string ref_json,fast_json;
+    std::vector<float> ref_step,fast_step;
+    {
+        Counters counters(true);
+        ref_step=ref_dec.diagnostic_step_logits(arena,cross,prefix);
+        ref_json=counters.json();
+    }
+    arena.rewind(keep);
+    {
+        Counters counters(true);
+        fast_step=fast_dec.diagnostic_step_logits(arena,cross,prefix);
+        fast_json=counters.json();
+    }
+    CHECK(ref_json.find("\"decode_self_pair\"")==std::string::npos);
+    CHECK(ref_json.find("\"decode_cross_fused\"")==std::string::npos);
+    CHECK(fast_json.find("\"decode_self_pair\"")!=std::string::npos);
+    CHECK(fast_json.find("\"decode_cross_fused\"")!=std::string::npos);
+    compare_fast_logits("Full Q8_0 gen-step (fast paired_self+fused_cross vs ref)",ref_step,fast_step,0.05f);
 }
 void cross_feed_pages(const Device& device,const Pipelines& pipes,const std::filesystem::path& audio) {
     const auto path=root/"models/cohere-transcribe-2-nano-q4_k.gguf";
@@ -59,7 +136,7 @@ void cross_feed_pages(const Device& device,const Pipelines& pipes,const std::fil
         for (const auto mode:{KvMode::f32,KvMode::b4,KvMode::b8}) {
             const bool bounded=mode!=KvMode::f32;
             Arena arena(device,38'000'000,bounded);
-            Decoder decoder(device,pipes,model,weights,true,mode);
+            Decoder decoder(device,pipes,model,weights,true,mode,true);
             const auto cache=decoder.allocate_cross(arena,frames_out);
             const auto keep=arena.mark();
             auto input=arena.floats(size_t(t)*width);
@@ -81,6 +158,16 @@ void cross_feed_pages(const Device& device,const Pipelines& pipes,const std::fil
                      <<", logit RMS delta "<<std::sqrt(squared/logits.size())<<", max delta "<<maximum<<'\n';
             if (mode==KvMode::b4 && source==encoded.get()) CHECK(best==winner(reference));
             if (bounded) {
+                Decoder ref_dec(device,pipes,model,weights,true,mode,true);
+                Decoder fast_dec(device,pipes,model,weights,true,mode,false);
+                const auto ref_pre=ref_dec.diagnostic_logits(arena,cache,prefix);
+                const auto fast_pre=fast_dec.diagnostic_logits(arena,cache,prefix);
+                const auto ref_step=ref_dec.diagnostic_step_logits(arena,cache,prefix);
+                const auto fast_step=fast_dec.diagnostic_step_logits(arena,cache,prefix);
+                const std::string tag=(source==encoded.get() ? "Crisp " : "Flash ")+std::string(mode==KvMode::b4 ? "b4" : "b8");
+                compare_fast_logits((tag+" prefill").c_str(),ref_pre,fast_pre,0.05f);
+                CHECK(top2(ref_pre).id1==top2(fast_pre).id1);
+                compare_fast_logits((tag+" gen-step").c_str(),ref_step,fast_step,0.05f);
                 CHECK(arena.peak()<arena.capacity());
                 arena.release(cache.lease);
             }
@@ -219,5 +306,6 @@ int main(int argc,char** argv) {
         }
         std::cout<<reference.size()<<" exact greedy IDs and heterogeneous rolling slots at K=1,4,8,16\n";
         cross_feed_pages(device,pipes,audio);
+        fast_decode_logits_parity(device,cache,audio);
     }
 }

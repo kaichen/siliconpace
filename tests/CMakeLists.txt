@@ -27,6 +27,10 @@ add_executable(ane_encoder_check ane_encoder_check.mm)
 target_link_libraries(ane_encoder_check PRIVATE siliconpace_core)
 add_test(NAME media_decode COMMAND Python3::Interpreter -B
     "${CMAKE_CURRENT_SOURCE_DIR}/media_decode.py" $<TARGET_FILE:pacetranscribe>)
+add_test(NAME no_net_contract COMMAND Python3::Interpreter -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/no_net_contract.py"
+    $<TARGET_FILE:pacetranscribe> $<TARGET_FILE:pacespeech> "${PROJECT_SOURCE_DIR}")
+set_tests_properties(no_net_contract PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
 add_test(NAME export_cli COMMAND Python3::Interpreter
     "${CMAKE_CURRENT_SOURCE_DIR}/export_cli.py" $<TARGET_FILE:pacetranscribe> "${PROJECT_SOURCE_DIR}")
 set_tests_properties(export_cli PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
