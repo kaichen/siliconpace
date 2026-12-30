@@ -124,8 +124,9 @@ void Digest::append(const void* bytes,size_t n) {
     }
 }
 std::string Digest::finish() {
+    CC_SHA256_CTX copy=*static_cast<CC_SHA256_CTX*>(state_);
     unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(bytes,static_cast<CC_SHA256_CTX*>(state_));
+    CC_SHA256_Final(bytes,&copy);
     constexpr char hex[]="0123456789abcdef";
     std::string text;
     for (auto value:bytes) { text+=hex[value>>4];text+=hex[value&15]; }

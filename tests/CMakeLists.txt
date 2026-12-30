@@ -21,6 +21,7 @@ add_test(NAME pace_abi COMMAND Python3::Interpreter -B
 flash_test(ane_marginal ane_marginal.cpp)
 flash_test(ane_profile ane_profile.cpp)
 flash_test(ane_package ane_package.cpp)
+flash_test(chunker_s2 chunker_s2.cpp)
 add_test(NAME ane_cache_publish COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/ane_cache_publish.py")
 add_executable(ane_encoder_check ane_encoder_check.mm)
 target_link_libraries(ane_encoder_check PRIVATE siliconpace_core)

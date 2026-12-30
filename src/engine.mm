@@ -2,6 +2,7 @@
 #include "engine.hpp"
 #include "ane/encoder.hpp"
 #include "ane/package.hpp"
+#include "ane/replay.hpp"
 #include "ane/scheduler.hpp"
 #include "audio/mel.hpp"
 #include "bench/counters.hpp"
@@ -27,11 +28,17 @@
 
 namespace flash {
 namespace {
-std::vector<EncoderJob::Route> read_ane_replay(const char* path) {
+std::vector<ReplayEntry> read_ane_replay(const char* path) {
     if (!path || !*path) return {};
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot read Core ML routing replay");
-    std::vector<EncoderJob::Route> routes;
+    std::vector<ReplayEntry> routes;
+    auto is_int=[&](id v) {
+        if (![v isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)v)==CFBooleanGetTypeID()) return false;
+        const double d=[v doubleValue];
+        return std::isfinite(d) && std::trunc(d)==d;
+    };
     for (std::string line;std::getline(input,line);) @autoreleasepool {
         NSData* bytes=[NSData dataWithBytes:line.data() length:line.size()];
         id json=[NSJSONSerialization JSONObjectWithData:bytes options:0 error:nullptr];
@@ -39,11 +46,34 @@ std::vector<EncoderJob::Route> read_ane_replay(const char* path) {
         NSDictionary* row=json;
         NSNumber* index=row[@"chunk_index"];
         NSString* backend=row[@"backend"];
-        if (![index isKindOfClass:NSNumber.class] || ![index isEqual:@(routes.size())] ||
+        if (!is_int(index) || ![index isEqual:@(routes.size())] ||
             ![backend isKindOfClass:NSString.class]) throw std::runtime_error("invalid Core ML routing replay order");
-        if ([backend isEqualToString:@"ane"]) routes.push_back(EncoderJob::Route::ane);
-        else if ([backend isEqualToString:@"metal"]) routes.push_back(EncoderJob::Route::metal);
+        ReplayEntry entry{};
+        if ([backend isEqualToString:@"ane"]) entry.route=EncoderJob::Route::ane;
+        else if ([backend isEqualToString:@"metal"]) entry.route=EncoderJob::Route::metal;
         else throw std::runtime_error("invalid Core ML routing replay backend");
+        if (id s=row[@"start_sample"];s && s!=NSNull.null) {
+            if (!is_int(s) || [s longLongValue]<0) throw std::runtime_error("invalid Core ML replay start_sample");
+            entry.start_sample=[s longLongValue];
+        }
+        if (id e=row[@"end_sample"];e && e!=NSNull.null) {
+            if (!is_int(e) || [e longLongValue]<0) throw std::runtime_error("invalid Core ML replay end_sample");
+            entry.end_sample=[e longLongValue];
+        }
+        if (id vr=row[@"valid_rows"];vr && vr!=NSNull.null) {
+            if (!is_int(vr) || [vr longLongValue]<0 || [vr unsignedLongLongValue]>UINT32_MAX)
+                throw std::runtime_error("invalid Core ML replay valid_rows");
+            entry.valid_rows=static_cast<uint32_t>([vr unsignedLongLongValue]);
+        }
+        if (id ch=row[@"chunker"];ch && ch!=NSNull.null) {
+            if (![ch isKindOfClass:NSString.class]) throw std::runtime_error("invalid Core ML replay chunker");
+            entry.chunker=std::string([ch UTF8String]);
+        }
+        if (id sha=row[@"pcm_sha256"];sha && sha!=NSNull.null) {
+            if (![sha isKindOfClass:NSString.class]) throw std::runtime_error("invalid Core ML replay pcm_sha256");
+            entry.pcm_sha256=std::string([sha UTF8String]);
+        }
+        routes.push_back(std::move(entry));
     }
     if (routes.empty() || !input.eof()) throw std::runtime_error("empty or unreadable Core ML routing replay");
     return routes;
@@ -104,8 +134,10 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const auto& tokenizer=session.tokenizer;
         const auto prompt=tokenizer.prompt(c.language,c.mode);
         PcmReader pcm(c.input,c.pcm_only);
-        Chunker chunks(pcm,model.rate,model.clip,model.search);
+        Chunker chunks(pcm,model.rate,model.clip,model.search,
+                       c.chunker=="s2" ? ChunkerMode::s2 : ChunkerMode::legacy);
         Digest pcm_digest,token_digest;
+        std::string pcm_sha256;
         const auto& model_hash=session.model_hash;
         const auto hash_ms=resident ? 0. : session.hash_ms;
         const auto* replay_path=app_env("ANE_REPLAY_ROUTE");
@@ -226,7 +258,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                     const auto settings=model_hash.value+"|"+std::to_string(c.ane_inflight)+"|"+
                         std::to_string(enc_limit)+"|"+std::to_string(batch_limit)+"|"+std::to_string(c.k_step)+"|"+
                         std::to_string(c.max_new_tokens)+"|"+std::to_string(c.materialize_logits)+"|"+
-                        std::to_string(c.bench_families)+"|"+c.pace;
+                        std::to_string(c.bench_families)+"|"+c.pace+"|"+c.chunker;
                     key.append(settings.data(),settings.size());
                     constexpr std::string_view version="pace-v2";
                     key.append(version.data(),version.size());
@@ -271,12 +303,13 @@ void run_transcription(const RunConfig& c,Session* resident) {
                             if (!chunk) break;
                             auto job=std::make_shared<EncoderJob>();
                             job->index=submitted++;job->span=chunk->span;
-                            if (!replay.empty()) {
-                                if (job->index>=replay.size()) throw std::runtime_error("Core ML replay has too few chunks");
-                                job->route=replay[job->index];
-                            }
                             job->frames=uint32_t(chunk->samples.size()/model.hop);
                             job->rows=Encoder::time_rows(job->frames);
+                            if (!replay.empty()) {
+                                if (job->index>=replay.size()) throw std::runtime_error("Core ML replay has too few chunks");
+                                validate_replay_entry(replay[job->index],job->index,job->span,job->rows,c.chunker);
+                                job->route=replay[job->index].route;
+                            }
                             if (!job->frames || job->frames>AneEncoder::mel_bucket) throw std::runtime_error("audio chunk outside Core ML bucket");
                             pcm_digest.append(chunk->samples.data(),chunk->samples.size_bytes());
                             samples=chunk->span.end;
@@ -480,6 +513,8 @@ void run_transcription(const RunConfig& c,Session* resident) {
                     std::ostringstream row;
                     row<<"{\"chunk_index\":"<<job->index<<",\"backend\":\""<<(job->used_ane?"ane":"metal")<<"\""
                        <<",\"retried\":"<<(job->retried?"true":"false")
+                       <<",\"start_sample\":"<<job->span.start<<",\"end_sample\":"<<job->span.end
+                       <<",\"chunker\":"<<json_string(c.chunker)
                        <<",\"valid_rows\":"<<job->rows<<",\"padded_rows\":"<<(job->used_ane ? max_frames-job->rows : 0)
                        <<",\"queue_wait_ms\":"<<since_start(job->claimed_at)-since_start(job->queued_at)
                        <<",\"prediction_start_ms\":"<<since_start(job->work_start)
@@ -507,6 +542,10 @@ void run_transcription(const RunConfig& c,Session* resident) {
             producer.join();ane_worker.join();
             if (active || index!=submitted || !ordered.empty() || !jobs.drained()) throw std::runtime_error("unfinished hybrid decoder stream");
             if (!replay.empty() && replay.size()!=submitted) throw std::runtime_error("Core ML replay has too many chunks");
+            if (!replay.empty()) {
+                pcm_sha256=pcm_digest.finish();
+                validate_replay_pcm(replay,pcm_sha256);
+            }
             if (residency.valid()) residency.get();
             ane_peak_inflight=jobs.peak_ane_inflight();
             // Exclude deliberate inter-command gaps from overlap accounting.
@@ -904,10 +943,11 @@ void run_transcription(const RunConfig& c,Session* resident) {
             if (!key.starts_with("ctc.") && !key.starts_with("wb.")) formats.insert(type_name(tensor.type));
         std::ostringstream json;
         json.precision(10);
+        if (pcm_sha256.empty()) pcm_sha256=pcm_digest.finish();
         json<<"{\n  \"schema_version\":1,\"status\":\"complete\",\"engine\":\"PaceTranscribe\",\n  \"arguments\":[";
         for (size_t i=0;i<c.arguments.size();++i) json<<(i?",":"")<<json_string(c.arguments[i]);
         json<<"],\n  \"input\":"<<json_string(c.input.string())<<",\"source_url\":"<<json_string(c.source)
-            <<",\"pcm_samples\":"<<samples<<",\"pcm_sha256\":"<<json_string(pcm_digest.finish())
+            <<",\"pcm_samples\":"<<samples<<",\"pcm_sha256\":"<<json_string(pcm_sha256)
             <<",\"audio_decoder\":"<<json_string(std::string(pcm.decoder()))
             <<",\"ffmpeg_used\":false,\"ffmpeg_version\":\"\""
             <<",\n  \"model\":"<<json_string(c.model.string())<<",\"model_name\":"<<json_string(model_name)
@@ -925,7 +965,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
             <<",\"shader_revision\":"<<json_string(Pipelines::revision())
             <<",\"shader_archive_hits\":"<<pipes.hits()
             <<",\"backend\":"<<json_string(ane_jobs ? "Metal+CoreML" : "Metal")<<",\"ane\":"<<(ane_jobs?"true":"false")
-            <<",\"align\":\"none\",\"profile\":"<<json_string(c.profile)
+            <<",\"align\":\"none\",\"profile\":"<<json_string(c.profile)<<",\"chunker\":"<<json_string(c.chunker)
             <<",\"nano_arena_slots\":"<<c.nano_arena<<",\"materialize_logits\":"<<(c.materialize_logits?"true":"false")
             <<",\"precision\":"<<json_string(kv_mode==KvMode::b4 ? "fp32-accumulation-cross-q8-self-f16" :
                  kv_mode==KvMode::b8 ? "fp32-accumulation-cross-q4-self-q8" :
@@ -1036,7 +1076,7 @@ void worker_reply(NSDictionary* fields) {
 }
 
 RunConfig worker_request(const RunConfig& defaults,NSDictionary* data) {
-    static NSSet* fields=[NSSet setWithArray:@[@"id",@"input",@"output_dir",@"language",@"enc_batch",@"dec_batch",@"ane"]];
+    static NSSet* fields=[NSSet setWithArray:@[@"id",@"input",@"output_dir",@"language",@"enc_batch",@"dec_batch",@"ane",@"chunker"]];
     for (NSString* key in data)
         if (![fields containsObject:key]) throw std::runtime_error("unknown worker field");
     auto string=[&](NSString* name) {
@@ -1057,6 +1097,11 @@ RunConfig worker_request(const RunConfig& defaults,NSDictionary* data) {
     c.input=string(@"input");
     c.output=string(@"output_dir");
     if (data[@"language"]) c.language=string(@"language");
+    if (data[@"chunker"]) {
+        c.chunker=string(@"chunker");
+        if (c.chunker!="legacy" && c.chunker!="s2")
+            throw std::runtime_error("invalid worker chunker");
+    }
     if (data[@"enc_batch"]) c.enc_batch=batch(@"enc_batch");
     if (data[@"dec_batch"]) c.dec_batch=batch(@"dec_batch");
     if (id enabled=data[@"ane"]) {
@@ -1066,7 +1111,7 @@ RunConfig worker_request(const RunConfig& defaults,NSDictionary* data) {
         else if (c.ane==AneMode::off) throw std::runtime_error("start worker with an ANE mode first");
     }
     c.arguments.insert(c.arguments.end(),{"--input",c.input.string(),"--output-dir",c.output.string(),
-        "--language",c.language,"--enc-batch",std::to_string(c.enc_batch)});
+        "--language",c.language,"--chunker",c.chunker,"--enc-batch",std::to_string(c.enc_batch)});
     if (c.dec_batch) c.arguments.insert(c.arguments.end(),{"--dec-batch",std::to_string(*c.dec_batch)});
     if (c.ane==AneMode::off) c.arguments.push_back("--no-ane");
     return c;
