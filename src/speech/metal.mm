@@ -2,9 +2,12 @@
 #include "model/gguf.hpp"
 #include "speech_shaders.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string_view>
 #include <unistd.h>
@@ -135,11 +138,69 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
     NSError *err = nil;
     auto library = [device newLibraryWithSource:[NSString stringWithUTF8String:shaders] options:options error:&err];
     if (!library) throw std::runtime_error(describe(err));
+
+    namespace fs = std::filesystem;
+    fs::path cacheDir;
+    if (const char *env = std::getenv("PACESPEECH_SHADER_CACHE")) {
+        if (*env) cacheDir = env;
+    } else if (const char *home = std::getenv("HOME")) {
+        if (*home) cacheDir = fs::path(home) / ".cache/siliconpace/pacespeech/shaders";
+    }
+    fs::path archivePath;
+    id<MTLBinaryArchive> archive = nil;
+    bool loadedFromDisk = false, archiveChanged = false;
+    if (!cacheDir.empty()) {
+        std::error_code ec;
+        fs::create_directories(cacheDir, ec);
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH]{};
+        CC_SHA256(shaders, CC_LONG(std::strlen(shaders)), digest);
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string hash;
+        hash.reserve(CC_SHA256_DIGEST_LENGTH * 2);
+        for (unsigned char b : digest) {
+            hash.push_back(hex[b >> 4]);
+            hash.push_back(hex[b & 0xf]);
+        }
+        const auto ver = NSProcessInfo.processInfo.operatingSystemVersion;
+        std::string build = NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String ?: "macos";
+        for (char &c : build) if (!std::isalnum(static_cast<unsigned char>(c))) c = '_';
+        archivePath = cacheDir / (hash + "-" + std::to_string(device.registryID) + "-" +
+                                  std::to_string(ver.majorVersion) + "." +
+                                  std::to_string(ver.minorVersion) + "." +
+                                  std::to_string(ver.patchVersion) + "-" + build + ".metalarc");
+        MTLBinaryArchiveDescriptor *archiveDesc = [MTLBinaryArchiveDescriptor new];
+        if (fs::is_regular_file(archivePath, ec)) {
+            archiveDesc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archivePath.c_str()]];
+            loadedFromDisk = true;
+        }
+        NSError *archErr = nil;
+        archive = [device newBinaryArchiveWithDescriptor:archiveDesc error:&archErr];
+        if (!archive && archiveDesc.url) {
+            archiveDesc.url = nil;
+            loadedFromDisk = false;
+            archive = [device newBinaryArchiveWithDescriptor:archiveDesc error:&archErr];
+        }
+    }
+
     auto pipeline = [&](NSString *name) {
         NSError *error = nil;
         id<MTLFunction> function = [library newFunctionWithName:name];
         if (!function) throw std::runtime_error("Missing speech kernel " + std::string(name.UTF8String));
-        auto p = [device newComputePipelineStateWithFunction:function error:&error];
+        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = function;
+        id<MTLComputePipelineState> p = nil;
+        if (archive) {
+            desc.binaryArchives = @[archive];
+            if (loadedFromDisk) {
+                p = [device newComputePipelineStateWithDescriptor:desc
+                    options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&error];
+                if (p) ++archiveHits;
+            }
+            if (!p && [archive addComputePipelineFunctionsWithDescriptor:desc error:&error])
+                archiveChanged = true;
+        }
+        if (!p) p = [device newComputePipelineStateWithDescriptor:desc
+            options:MTLPipelineOptionNone reflection:nil error:&error];
         if (!p) throw std::runtime_error(describe(error));
         return p;
     };
@@ -151,6 +212,7 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
         return fallback;
     };
     directMM = flag("PACESPEECH_DIRECT_MM", flag("PACESPEECH_DIRECT", dynamicCaching));
+    unretainedCB = !flag("PACESPEECH_RETAINED_CB", false);
     for (int i = 0; i < 3; ++i) {
         NSString *fmt = @[@"q4", @"q8", @"bf16"][i];
         mv[i] = pipeline([@"ming_mv_" stringByAppendingString:fmt]);
@@ -172,11 +234,20 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
     euler = pipeline(@"ming_euler");
     cls = pipeline(@"ming_cls");
     upsample = pipeline(@"ming_upsample");
+    auto probe = pipeline(@"ming_probe_lane_map");
+    if (archiveChanged && archive && !archivePath.empty()) {
+        const auto temp = archivePath.string() + "." + std::to_string(getpid()) + ".tmp";
+        NSURL *tmpUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:temp.c_str()]];
+        NSError *saveErr = nil;
+        std::error_code saveEc;
+        if ([archive serializeToURL:tmpUrl error:&saveErr])
+            fs::rename(temp, archivePath, saveEc);
+        fs::remove(temp, saveEc);
+    }
     zero = make(1024);
     directLaneOk = false;
     const char *forceFail = std::getenv("SILICONPACE_FORCE_LANE_PROBE_FAIL");
     if (!(forceFail && std::string_view(forceFail) == "1")) {
-        auto probe = pipeline(@"ming_probe_lane_map");
         auto fIn = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
         auto hIn = [device newBufferWithLength:64 * sizeof(_Float16) options:MTLResourceStorageModeShared];
         auto aIn = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
@@ -184,6 +255,8 @@ Metal::Metal() : device(MTLCreateSystemDefaultDevice()), queue([device newComman
         auto fMap = [device newBufferWithLength:32 * 2 * sizeof(float) options:MTLResourceStorageModeShared];
         auto hMap = [device newBufferWithLength:32 * 2 * sizeof(float) options:MTLResourceStorageModeShared];
         auto mmaOut = [device newBufferWithLength:64 * sizeof(float) options:MTLResourceStorageModeShared];
+        if (!fIn || !hIn || !aIn || !bIn || !fMap || !hMap || !mmaOut)
+            throw std::runtime_error("PaceSpeech lane probe buffer allocation failed");
         auto *fp = static_cast<float *>(fIn.contents);
         auto *hp = static_cast<_Float16 *>(hIn.contents);
         auto *ap = static_cast<float *>(aIn.contents);
@@ -242,9 +315,15 @@ Buffer Metal::make(size_t elements) const {
 }
 
 void Metal::begin() {
-    commands = [queue commandBuffer];
+    if (commands || encoder)
+        throw std::logic_error("PaceSpeech command buffer already active");
+    commands = unretainedCB ? [queue commandBufferWithUnretainedReferences] : [queue commandBuffer];
+    if (!commands) throw std::runtime_error("PaceSpeech GPU unavailable");
     encoder = [commands computeCommandEncoder];
-    if (!encoder) throw std::runtime_error("PaceSpeech GPU unavailable");
+    if (!encoder) {
+        commands = nil;
+        throw std::runtime_error("PaceSpeech GPU unavailable");
+    }
 }
 
 void Metal::finish() {

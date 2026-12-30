@@ -32,6 +32,8 @@ struct Scratch {
     Buffer x, norm, q, k, v, attention, delta, a, positions;
 
     void reserve(Metal &gpu, u32 rows) {
+        if (gpu.commands)
+            throw std::logic_error("Cannot grow Scratch while Metal command buffer is active");
         if (rows <= capacity) return;
         u32 size = (rows + 31) / 32 * 32;
         for (Buffer *p : {&x, &norm, &q, &k, &v, &attention, &delta})
@@ -218,6 +220,8 @@ struct Model::Impl : Network {
     }
 
     void prepareTime(int steps) {
+        if (gpu.commands)
+            throw std::logic_error("Cannot call prepareTime while Metal command buffer is active");
         if (steps < 1 || steps > 1024) throw std::runtime_error("Ming steps must be in 1..1024");
         if (int(deltas.size()) == steps) return;
         auto t = timesteps(steps);

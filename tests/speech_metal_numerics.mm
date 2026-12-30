@@ -6,7 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <stdexcept>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -382,6 +385,104 @@ int check_swiglu_fusion(bool use_direct) {
     }
     return 0;
 }
+
+int check_archive_and_lifecycle() {
+    namespace fs = std::filesystem;
+    char tmpl[] = "/tmp/pacespeech-archive-XXXXXX";
+    if (!mkdtemp(tmpl)) {
+        std::fprintf(stderr, "Failed to create temp cache dir\n");
+        return 1;
+    }
+    fs::path dir(tmpl);
+    auto cleanup = [&] {
+        unsetenv("PACESPEECH_SHADER_CACHE");
+        unsetenv("PACESPEECH_RETAINED_CB");
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    };
+    setenv("PACESPEECH_SHADER_CACHE", dir.c_str(), 1);
+    setenv("PACESPEECH_DIRECT_MM", "1", 1);
+    unsetenv("PACESPEECH_RETAINED_CB");
+    {
+        Metal cold;
+        if (cold.archiveHits != 0 || !cold.unretainedCB) {
+            std::fprintf(stderr, "Cold Metal unexpected state: hits=%zu unretained=%d\n",
+                         cold.archiveHits, int(cold.unretainedCB));
+            cleanup();
+            return 1;
+        }
+        size_t arcCount = 0;
+        for (const auto &entry : fs::directory_iterator(dir))
+            if (entry.path().extension() == ".metalarc") ++arcCount;
+        if (arcCount != 1) {
+            std::fprintf(stderr, "Expected 1 .metalarc file, found %zu\n", arcCount);
+            cleanup();
+            return 1;
+        }
+    }
+    {
+        Metal hot;
+        if (hot.archiveHits == 0) {
+            std::fprintf(stderr, "Hot Metal had 0 archive hits\n");
+            cleanup();
+            return 1;
+        }
+        // Double begin() must throw std::logic_error.
+        hot.begin();
+        bool threw = false;
+        try {
+            hot.begin();
+        } catch (const std::logic_error &) {
+            threw = true;
+        }
+        hot.finish();
+        if (!threw) {
+            std::fprintf(stderr, "Double begin() did not throw std::logic_error\n");
+            cleanup();
+            return 1;
+        }
+        // Compare default unretainedCB vs explicit retained CB on linear output.
+        setenv("PACESPEECH_RETAINED_CB", "1", 1);
+        Metal retained;
+        if (retained.unretainedCB) {
+            std::fprintf(stderr, "PACESPEECH_RETAINED_CB=1 did not disable unretainedCB\n");
+            cleanup();
+            return 1;
+        }
+        std::vector<Buffer> keep;
+        constexpr u32 in = 128, out = 64, rows = 24;
+        Linear op = make_linear(hot, in, out, 8, true, keep);
+        Buffer x = hot.make(size_t(rows) * in);
+        for (size_t i = 0; i < size_t(rows) * in; ++i)
+            x.data()[i] = bf(next_float(-2.0f, 2.0f));
+        Buffer yUnret = hot.make(size_t(rows) * out);
+        Buffer yRet = retained.make(size_t(rows) * out);
+        hot.begin();
+        hot.linear(op, x, yUnret, rows, Activation::gelu);
+        hot.finish();
+        retained.begin();
+        retained.linear(op, x, yRet, rows, Activation::gelu);
+        retained.finish();
+        if (std::memcmp(yUnret.data(), yRet.data(), size_t(rows) * out * sizeof(BF)) != 0) {
+            std::fprintf(stderr, "Unretained vs retained CB mismatch\n");
+            cleanup();
+            return 1;
+        }
+    }
+    // Empty PACESPEECH_SHADER_CACHE disables archive cleanly.
+    setenv("PACESPEECH_SHADER_CACHE", "", 1);
+    unsetenv("PACESPEECH_RETAINED_CB");
+    {
+        Metal disabled;
+        if (disabled.archiveHits != 0) {
+            std::fprintf(stderr, "Disabled cache reported hits=%zu\n", disabled.archiveHits);
+            cleanup();
+            return 1;
+        }
+    }
+    cleanup();
+    return 0;
+}
 } // namespace
 
 int main() {
@@ -392,6 +493,7 @@ int main() {
         if (check_swiglu_fusion(false) != 0) return 1;
         if (check_small_and_qkv_boundaries() != 0) return 1;
         if (check_short_select_and_refm() != 0) return 1;
+        if (check_archive_and_lifecycle() != 0) return 1;
         unsetenv("PACESPEECH_DIRECT_MM");
         std::printf("speech_metal_numerics: OK\n");
         return 0;
