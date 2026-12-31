@@ -108,6 +108,8 @@ struct TranscribeWorkspace: View {
                     Spacer()
                     PrimaryAction(kind: .transcribe)
                 }
+            } else if app.job?.sourceProjectID != nil {
+                PrimaryAction(kind: .transcribe)
             }
         }
     }

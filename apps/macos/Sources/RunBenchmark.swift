@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 extension Project {
@@ -22,13 +23,27 @@ struct RunBenchmark {
     let pressureSamples, samples: Int?
 
     init(_ project: Project, _ report: [String: Any]) {
-        func number(_ raw: Any?) -> Double? {
-            guard let n = (raw as? NSNumber)?.doubleValue, n.isFinite, n >= 0 else { return nil }
+        func numeric(_ raw: Any?) -> NSNumber? {
+            guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
             return n
         }
+        func number(_ raw: Any?) -> Double? {
+            guard let n = numeric(raw)?.doubleValue, n.isFinite, n >= 0 else { return nil }
+            return n
+        }
+        func positiveNumber(_ raw: Any?) -> Double? {
+            guard let n = number(raw), n > 0 else { return nil }
+            return n
+        }
+        func count(_ raw: Any?, minimum: Int = 1) -> Int? {
+            guard let n = numeric(raw), !CFNumberIsFloatType(n),
+                  let value = Int(exactly: n), value >= minimum else { return nil }
+            return value
+        }
+        func bytes(_ raw: Any?) -> Int64? { count(raw).map(Int64.init) }
         func ratio(_ n: Double?, _ d: Double?) -> Double? {
             guard let n, let d, n > 0, d > 0 else { return nil }
-            return number(n / d)
+            return positiveNumber(n / d)
         }
         let timing = report["timing_ms"] as? [String: Any]
         let memory = report["memory_bytes"] as? [String: Any]
@@ -40,42 +55,42 @@ struct RunBenchmark {
         crossSetupMS = number(timing?["cross_setup"])
         decodeMS = number(timing?["decode"])
         loadSeconds = number(report["load_s"])
-        generationSeconds = number(report["generation_s"])
+        generationSeconds = positiveNumber(report["generation_s"])
         gpuSeconds = number(report["gpu_s"])
         gpuJoules = number(report["gpu_joules_estimate"])
-        tokens = report["emitted_tokens"] as? Int
+        tokens = count(report["emitted_tokens"], minimum: 0)
         tokensPerSecond = ratio(tokens.map(Double.init), decodeMS.map { $0 / 1000 })
         backend = report["backend"] as? String
         if project.kind == .transcribe {
-            audioSeconds = number(report["pcm_samples"]).map { $0 / 16000 } ?? project.duration
-            totalSeconds = number(timing?["total"]).map { $0 / 1000 } ?? project.elapsed
+            audioSeconds = number(report["pcm_samples"]).map { $0 / 16000 } ?? number(project.duration) ?? 0
+            totalSeconds = number(timing?["total"]).map { $0 / 1000 } ?? number(project.elapsed) ?? 0
             rtf = ratio(totalSeconds, audioSeconds)
             speedMultiplier = ratio(audioSeconds, totalSeconds)
             device = report["gpu"] as? String
-            peakBytes = memory?["peak_footprint"] as? Int64 ?? memory?["peak_rss"] as? Int64
-            metalBytes = memory?["metal_allocated_sampled_peak"] as? Int64
+            peakBytes = bytes(memory?["peak_footprint"]) ?? bytes(memory?["peak_rss"])
+            metalBytes = bytes(memory?["metal_allocated_sampled_peak"])
         } else {
-            audioSeconds = number(report["audio_s"]) ?? project.duration
-            totalSeconds = number(report["total_s"]) ?? project.elapsed
-            rtf = number(report["rtf"]) ?? ratio(generationSeconds, audioSeconds)
+            audioSeconds = number(report["audio_s"]) ?? number(project.duration) ?? 0
+            totalSeconds = number(report["total_s"]) ?? number(project.elapsed) ?? 0
+            rtf = positiveNumber(report["rtf"]) ?? ratio(generationSeconds, audioSeconds)
             speedMultiplier = ratio(1, rtf)
             device = report["device"] as? String
             peakBytes = nil
-            metalBytes = report["peak_metal_bytes"] as? Int64
+            metalBytes = bytes(report["peak_metal_bytes"])
         }
-        aneJobs = encoder?["coreml_jobs"] as? Int
-        metalJobs = encoder?["metal_jobs"] as? Int
-        chunks = report["chunks"] as? Int
-        encoderBatch = report["effective_enc_batch"] as? Int
-        decoderBatch = report["effective_dec_batch"] as? Int
-        fragments = report["fragments"] as? Int
-        batchCount = (report["batches"] as? [Any])?.count
-        steps = report["steps"] as? Int
-        sampleRate = report["sample_rate"] as? Int
+        aneJobs = count(encoder?["coreml_jobs"], minimum: 0)
+        metalJobs = count(encoder?["metal_jobs"], minimum: 0)
+        chunks = count(report["chunks"])
+        encoderBatch = count(report["effective_enc_batch"])
+        decoderBatch = count(report["effective_dec_batch"])
+        fragments = count(report["fragments"])
+        batchCount = (report["batches"] as? [Any]).flatMap { $0.isEmpty ? nil : $0.count }
+        steps = count(report["steps"])
+        sampleRate = count(report["sample_rate"])
         waitMS = number(pace?["wait_ms"])
         gpuWatts = number(pace?["gpu_watts"])
         bandwidth = number(pace?["dcs_gbps"])
-        pressureSamples = pace?["pressure_samples"] as? Int
-        samples = pace?["samples"] as? Int
+        pressureSamples = count(pace?["pressure_samples"], minimum: 0)
+        samples = count(pace?["samples"], minimum: 0)
     }
 }

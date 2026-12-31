@@ -18,7 +18,7 @@ struct BenchmarkView: View {
                 }
                 if let generation = run.generationSeconds {
                     headline("生成耗时", seconds(generation))
-                } else {
+                } else if run.totalSeconds > 0 {
                     headline("总耗时", seconds(run.totalSeconds))
                 }
                 if let peak = run.peakBytes { headline("进程内存峰值", Format.size(peak)) }
@@ -45,7 +45,7 @@ struct BenchmarkView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 20), count: 3), spacing: 7) {
                     field("设备", run.device)
                     field("后端", run.backend)
-                    field("音频", seconds(run.audioSeconds))
+                    if run.audioSeconds > 0 { field("音频", seconds(run.audioSeconds)) }
                     field("启动", ms(run.startupMS))
                     field("梅尔频谱", ms(run.melMS))
                     field("编码", ms(run.encoderMS))
@@ -61,7 +61,9 @@ struct BenchmarkView: View {
                     if item.kind == .speech {
                         field("加载", run.loadSeconds.map(seconds))
                         field("GPU", run.gpuSeconds.map(seconds))
-                        field("总耗时", seconds(run.totalSeconds))
+                        if run.generationSeconds != nil && run.totalSeconds > 0 {
+                            field("总耗时", seconds(run.totalSeconds))
+                        }
                         field("片段", run.fragments.map(String.init))
                         field("批次", run.batchCount.map(String.init))
                         field("步数", run.steps.map(String.init))

@@ -208,7 +208,7 @@ enum DropInput {
             (voice != "instruct" || !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
     var ready: Bool {
-        guard let kind = page.tool else { return false }
+        guard retranscribing == nil, !showingSetup, let kind = page.tool else { return false }
         return job == nil && models.selected(kind) != nil && (kind == .speech ? textReady : !files.isEmpty)
     }
     func inUse(_ item: ModelSpec) -> Bool {
@@ -472,6 +472,8 @@ enum DropInput {
             try FileManager.default.trashItem(at: project.folder, resultingItemURL: nil)
             if selected?.id == project.id { page = .recent }
             if recentSpeech?.id == project.id { recentSpeech = nil }
+            if benchmarkProjectID == project.id { benchmarkProjectID = nil }
+            if retranscribing?.id == project.id { retranscribing = nil }
             projects.removeAll { $0.id == project.id }
         } catch { alert = error.localizedDescription }
     }

@@ -209,7 +209,11 @@ struct Sidebar: View {
             }
             if let job = app.job {
                 Button {
-                    app.page = job.sourceProjectID.map { .project($0) } ?? (job.kind == .speech ? .speech : .transcribe)
+                    if let id = job.sourceProjectID, app.projects.contains(where: { $0.id == id }) {
+                        app.page = .project(id)
+                    } else {
+                        app.page = job.kind == .speech ? .speech : .transcribe
+                    }
                 } label: {
                     HStack(spacing: 9) {
                         ProgressView().controlSize(.small)

@@ -266,7 +266,16 @@ enum MacChecks {
         }
 
         window.appearance = NSAppearance(named: .aqua)
+        app.page = .transcribe
+        try require(app.ready, "Expected a runnable workspace before opening sheets")
+        app.showingSetup = true
+        app.start()
+        try require(app.job == nil && !app.ready, "Workspace started behind setup")
+        app.showingSetup = false
         app.requestRetranscribe(first)
+        app.start()
+        try require(app.retranscribing == first && !app.ready && app.job == nil, "Workspace started behind sheet")
+        app.page = .project(first.id)
         try await until("retranscribe sheet", limit: 5) { window.attachedSheet != nil }
         guard let sheet = window.attachedSheet else { throw PaceError("Missing sheet") }
         sheet.appearance = NSAppearance(named: .aqua)
@@ -291,6 +300,29 @@ enum MacChecks {
                                            "pace": ["gpu_watts": NSNull(), "dcs_gbps": NSNull()]])
         try require(sparse.speedMultiplier == nil && sparse.rtf == nil && sparse.tokensPerSecond == nil
                     && sparse.gpuWatts == nil && sparse.bandwidth == nil, "Invalid benchmark fallback")
+        let malformed = """
+        {"timing_ms":{"startup":true,"decode":false},"memory_bytes":{"peak_footprint":0,"peak_rss":4096,
+         "metal_allocated_sampled_peak":0},"chunks":true,"effective_enc_batch":1.0,"effective_dec_batch":-1,
+         "emitted_tokens":false,"coreml_encoder":{"coreml_jobs":0,"metal_jobs":1},
+         "pace":{"pressure_samples":-1,"samples":2.5,"wait_ms":0,"gpu_watts":1}}
+        """
+        guard let report = try JSONSerialization.jsonObject(with: Data(malformed.utf8)) as? [String: Any]
+        else { throw PaceError("Invalid benchmark fixture") }
+        let parsed = RunBenchmark(second, report)
+        try require(parsed.startupMS == nil && parsed.decodeMS == nil && parsed.chunks == nil && parsed.tokens == nil
+                    && parsed.encoderBatch == nil && parsed.decoderBatch == nil && parsed.pressureSamples == nil
+                    && parsed.samples == nil, "Accepted booleans or invalid counters")
+        try require(parsed.aneJobs == 0 && parsed.metalJobs == 1 && parsed.waitMS == 0 && parsed.gpuWatts == 1
+                    && parsed.peakBytes == 4096 && parsed.metalBytes == nil, "Lost valid numbers or RSS fallback")
+        let speech = Project(id: UUID(), kind: .speech, title: "QA", date: Date(), original: nil, model: "q4",
+                             language: "zh", pace: .eco, duration: 4, elapsed: 2, voice: nil, aneJobs: nil,
+                             modelID: "q4", clean: nil)
+        let fallback = RunBenchmark(speech, ["rtf": 0, "generation_s": 1, "audio_s": 4, "peak_metal_bytes": true])
+        try require(fallback.rtf == 0.25 && fallback.speedMultiplier == 4 && fallback.metalBytes == nil,
+                    "Invalid speech RTF or memory fallback")
+        let empty = RunBenchmark(speech, ["generation_s": 0, "steps": 0, "batches": [], "peak_metal_bytes": -1])
+        try require(empty.generationSeconds == nil && empty.rtf == nil && empty.steps == nil
+                    && empty.batchCount == nil && empty.metalBytes == nil, "Displayed invalid speech metrics")
         try await shot("retranscribe-result", window)
         app.benchmarkProjectID = second.id
         try await shot("retranscribe-benchmark", window)
