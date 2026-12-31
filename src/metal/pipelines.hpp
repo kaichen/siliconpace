@@ -14,6 +14,7 @@ public:
               uint32_t nano_slots=0,bool diagnostic_logits=false,bool throughput=false,AnePacing* pacing=nullptr);
     id<MTLComputePipelineState> get(std::string_view name) const;
     static std::string_view revision();
+    bool low_decode() const {return low_decode_;}
     unsigned hits() const { return hits_; }
     bool full_model() const {return full_model_;}
     bool full_production() const {return full_production_;}
@@ -32,6 +33,7 @@ public:
 private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
     unsigned hits_=0;
+    bool low_decode_=false;
     bool full_model_=false;
     bool full_production_=false,default_q8_decode_=false,dynamic_caching_=false,direct_lane_ok_=false;
     FullDecodeRoute full_decode_=FullDecodeRoute::control;

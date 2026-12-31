@@ -49,13 +49,15 @@ std::string_view down_variant() {
     "enc_m1_gate32_" #F, "enc_m1_gate64_" #F
 #define DECODE_NAMES(F) "decode_gemv_" #F, "decode_small_m_" #F, "head_tile_" #F, "decode_qkv_" #F, "decode_gate_up_" #F, \
     "head_tile_max_" #F, "head_tile_mma_" #F, "head_tile_mma8_" #F
-constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemv","gemv_batch",
+#define LOW_NAMES(F) "low_qkv_" #F, "low_cross_" #F, "low_dense_" #F, "low_gate_" #F, "low_head_" #F
+constexpr std::string_view functions[]={LOW_NAMES(q8_0),LOW_NAMES(q4_0),
+    "gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemv","gemv_batch",
     "enc_m1_direct_f16","enc_rms_packed","enc_gate_packed_q8_0",
     "dec_mma8_direct_q8_0","probe_simd_lane_map",
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
     "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","cross_pack",
     "embed_rows","kv_append","lm_head_partial","argmax_advance","slot_init",
-    "decode_qk_rope_append","decode_self_gqa","decode_cross_fused","decode_cross","decode_self_pair","decode_cross_partial","decode_cross_partial_exact","decode_cross_merge",
+    "decode_cross_128","decode_qk_rope_append","decode_self_gqa","decode_cross_fused","decode_cross","decode_self_pair","decode_cross_partial","decode_cross_partial_exact","decode_cross_merge",
     "decode_cross_f16","decode_cross_fused_f16",
     "head_reduce_advance","head_finish","embed_slots","gather_prompt_tail","cross_scatter",
     "conv_glu_tile","flash_enc_tile","decode_down8_q8_0","decode_down2_q8_0","decode_down64_q8_0","scale_swiglu_rows","enc_pack_down_input",
@@ -66,6 +68,7 @@ constexpr std::string_view functions[]={"gemm_f32","gemm_f16","gemm_q8_0","gemm_
     "dec_attn_self_f16","dec_attn_self_q8","dec_attn_cross_q8","dec_attn_cross_q4","dec_mv_q4_k",
     ENCODER_NAMES(f32),ENCODER_NAMES(f16),ENCODER_NAMES(q4_0),ENCODER_NAMES(q8_0),ENCODER_NAMES(q4_k),ENCODER_NAMES(q3_k),
     DECODE_NAMES(f32),DECODE_NAMES(f16),DECODE_NAMES(q4_0),DECODE_NAMES(q8_0),DECODE_NAMES(q4_k),DECODE_NAMES(q3_k)};
+#undef LOW_NAMES
 #undef DECODE_NAMES
 #undef ENCODER_NAMES
 }
@@ -159,8 +162,19 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
     std::array<bool,13> active_types{};
     if (model) for (const auto& [name,tensor]:model->gguf.tensors())
         if (!name.starts_with("ctc.") && !name.starts_with("wb.")) active_types[size_t(tensor.type)]=true;
+    // The fused route uses one format throughout, including the tied LM head.
+    if (model && throughput && !diagnostic_logits && model->e==1024 && model->a==128 &&
+        model->q_heads==2*model->kv_heads && model->u%128==0) {
+        const auto type=model->emb.tensor->type;
+        low_decode_=type==WeightType::q8_0 || type==WeightType::q4_0;
+        for (const auto& l:model->decoder)
+            for (auto m:{l.q,l.k,l.v,l.out,l.cq,l.co,l.ff.gate,l.ff.up,l.ff.down})
+                low_decode_ &= m.tensor->type==type;
+    }
     auto needed=[&](std::string_view name) {
         if (!model) return true;
+        if (name.starts_with("low_"))
+            return low_decode_ && name.ends_with(model->emb.tensor->type==WeightType::q8_0 ? "_q8_0" : "_q4_0");
         if (name=="decode_cross_f16" || name=="decode_cross_fused_f16" || name=="decode_down64_q8_0")
             return default_q8_decode_;
         if (name.starts_with("decode_down") || name=="decode_cross_fused")
@@ -181,7 +195,8 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if (name=="decode_cross_partial") return full_model_ && !full_cross_exact() && full_cross_splits(full_production_)>1;
         if (name=="decode_cross_merge")
             return full_model_ && full_cross_splits(full_production_)>1;
-        if (name=="decode_self_pair") return full_model_ && full_paired_self(full_production_);
+        if (name=="decode_cross_128") return low_decode_ && (!full_model_ || full_cross_splits(false)==1);
+        if (name=="decode_self_pair") return low_decode_ || (full_model_ && full_paired_self(full_production_));
         if (name.starts_with("head_tile_mma8_") && full_decode_!=FullDecodeRoute::head8) return false;
         if (name.starts_with("enc_m1_") && (!full_model_ ||
             (!name.starts_with(projection_variant()) && !name.starts_with(gate_variant()) && !name.starts_with(down_variant()))))
@@ -229,6 +244,9 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
             options:MTLPipelineOptionNone reflection:nil error:&error];
         if (!state || state.threadExecutionWidth!=32 || state.maxTotalThreadsPerThreadgroup<128)
             throw std::runtime_error("Metal pipeline "+std::string(name)+": "+explanation(error));
+        if (name.starts_with("low_") && state.maxTotalThreadsPerThreadgroup<
+            (name.starts_with("low_head_") ? 256u : name.starts_with("low_dense_") ? 128u : 512u))
+            low_decode_=false;
         types_.emplace(name,state);
     }
     if (changed && archive) {

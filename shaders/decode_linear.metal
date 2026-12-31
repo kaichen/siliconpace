@@ -1,16 +1,17 @@
 #include "quant.metal"
+#include "norm_rope.metal"
 
-// Lanes own four adjacent coefficients. Eight lanes share one 32-coefficient
-// group, so quant scales are decoded by one lane and broadcast to the others.
-template<uint Format>
+// Eight lanes share one 32-coefficient block. For low rows the coalesced
+// scale load avoids a branch and a shuffle on every four coefficients.
+template<uint Format,bool Direct=false>
 inline float4 weight4(device const uchar* row, uint k, uint lane) {
     if (Format==0) return float4(*reinterpret_cast<device const packed_float4*>(row+4*k));
     if (Format==1) return float4(*reinterpret_cast<device const packed_half4*>(row+2*k));
     if (Format==8 || Format==2) {
         row+=(k>>5)*(Format==8 ? 34 : 18);
         float scale=0;
-        if ((lane&7)==0) scale=float(*reinterpret_cast<device const half*>(row));
-        scale=simd_shuffle(scale,ushort(lane&~7u));
+        if (Direct || (lane&7)==0) scale=float(*reinterpret_cast<device const half*>(row));
+        if (!Direct) scale=simd_shuffle(scale,ushort(lane&~7u));
         const uint j=k&31;
         if (Format==8)
             return scale*float4(*reinterpret_cast<device const packed_char4*>(row+2+j));
@@ -84,11 +85,14 @@ DECODE_DENSE(decode_down2_q8_0,8,2)
 DECODE_FORMAT(q3_k,11)
 DECODE_FORMAT(q4_k,12)
 
-template<uint F>
-inline void qkv_dots(device const float* input,device const uchar* wq,device const uchar* wk,
+inline float4 load_x(device const float* x) { return *reinterpret_cast<device const packed_float4*>(x); }
+inline float4 load_x(threadgroup float* x) { return *reinterpret_cast<threadgroup float4*>(x); }
+
+template<uint F,uint Rows=4,uint Width=0,typename Input>
+inline void qkv_dots(Input input,device const uchar* wq,device const uchar* wk,
     device const uchar* wv,device float* q,device float* k,device float* v,constant Dispatch& p,
     uint2 group,uint simd,uint lane) {
-    const uint col=group.x*4+simd;
+    const uint col=group.x*(Width ? 16 : 4)+simd;
     if (col>=p.out_width) return;
     const uint a=p.origin, g=p.extent;
     device const uchar* w=col<a ? wq : (col<a+g ? wk : wv);
@@ -96,40 +100,40 @@ inline void qkv_dots(device const float* input,device const uchar* wq,device con
     const uint c=col<a ? col : (col<a+g ? col-a : col-a-g);
     const uint width=col<a ? a : g;
     w+=c*p.weight_stride;
-    const uint first=group.y*4;
-    float sums[4]={};
-    for (uint i=lane*4;i<p.in_width;i+=128) {
-        const auto wt=weight4<F>(w,i,lane);
-        for (uint j=0;j<4;++j) {
+    const uint first=group.y*Rows;
+    float sums[Rows]={};
+    for (uint i=lane*4;i<(Width ? Width : p.in_width);i+=128) {
+        const auto wt=weight4<F,(Width!=0)>(w,i,lane);
+        for (uint j=0;j<Rows;++j) {
             const uint row=first+j;
             if (row<p.rows)
-                sums[j]+=dot(wt,float4(*reinterpret_cast<device const packed_float4*>(input+row*p.in_width+i)));
+                sums[j]+=dot(wt,load_x(input+row*p.in_width+i));
         }
     }
-    for (uint j=0;j<4;++j) {
+    for (uint j=0;j<Rows;++j) {
         const float score=simd_sum(sums[j]);
         if (lane==0 && first+j<p.rows) out[(first+j)*width+c]=score;
     }
 }
 
-template<uint F>
-inline void gate_dots(device const float* input,device const uchar* gate,device const uchar* up,
+template<uint F,uint Rows=4,uint Width=0,typename Input>
+inline void gate_dots(Input input,device const uchar* gate,device const uchar* up,
     device const float* gb,device const float* ub,device float* product,constant Dispatch& p,
     uint2 group,uint simd,uint lane) {
-    const uint col=group.x*4+simd, first=group.y*4;
+    const uint col=group.x*(Width ? 16 : 4)+simd, first=group.y*Rows;
     if (col>=p.out_width) return;
     gate+=col*p.weight_stride;up+=col*p.weight_stride;
-    float g[4]={},u[4]={};
-    for (uint i=lane*4;i<p.in_width;i+=128) {
-        const auto wg=weight4<F>(gate,i,lane),wu=weight4<F>(up,i,lane);
-        for (uint j=0;j<4;++j) {
+    float g[Rows]={},u[Rows]={};
+    for (uint i=lane*4;i<(Width ? Width : p.in_width);i+=128) {
+        const auto wg=weight4<F,(Width!=0)>(gate,i,lane),wu=weight4<F,(Width!=0)>(up,i,lane);
+        for (uint j=0;j<Rows;++j) {
             const uint row=first+j;
             if (row>=p.rows) break;
-            const auto x=float4(*reinterpret_cast<device const packed_float4*>(input+row*p.in_width+i));
+            const auto x=load_x(input+row*p.in_width+i);
             g[j]+=dot(wg,x);u[j]+=dot(wu,x);
         }
     }
-    for (uint j=0;j<4;++j) {
+    for (uint j=0;j<Rows;++j) {
         const float gd=simd_sum(g[j]),ud=simd_sum(u[j]);
         if (lane==0 && first+j<p.rows)
             product[(first+j)*p.out_width+col]=silu(gd+((p.flags&1) ? gb[col] : 0))*(ud+((p.flags&2) ? ub[col] : 0));
@@ -154,20 +158,20 @@ PAIRED(q8_0,8)
 PAIRED(q3_k,11)
 PAIRED(q4_k,12)
 
-template<uint Format>
-inline void head_max_mv(device const float* input,device const uchar* weights,device HeadItem* partial,
+template<uint Format,uint Rows=4,uint Width=0,typename Input>
+inline void head_max_mv(Input input,device const uchar* weights,device HeadItem* partial,
     constant Dispatch& p,uint2 group,uint sg,uint lane,threadgroup HeadItem* scratch) {
-    constexpr uint Tile=32,Rows=4,Groups=8;
+    constexpr uint Tile=32,Groups=8;
     const uint row0=group.y*Rows,col0=group.x*Tile+sg;
     HeadItem best[Rows];
     for(uint r=0;r<Rows;++r) best[r]={-INFINITY,0xffffffffu,0};
     for (uint col=col0;col<min((group.x+1)*Tile,p.out_width);col+=Groups) {
         const auto w=weights+uint64_t(col)*p.weight_stride;
         float sum[Rows]={};
-        for (uint k=lane*4;k<p.in_width;k+=128) {
-            const auto wt=weight4<Format>(w,k,lane);
+        for (uint k=lane*4;k<(Width ? Width : p.in_width);k+=128) {
+            const auto wt=weight4<Format,(Width!=0)>(w,k,lane);
             for (uint i=0;i<Rows;++i) if (row0+i<p.rows)
-                sum[i]+=dot(wt,float4(*reinterpret_cast<device const packed_float4*>(input+(row0+i)*p.in_width+k)));
+                sum[i]+=dot(wt,load_x(input+(row0+i)*p.in_width+k));
         }
         for (uint i=0;i<Rows;++i) {
             const float score=simd_sum(sum[i]);
@@ -235,3 +239,95 @@ kernel void dec_mv_q4_k(device const float* input [[buffer(0)]],device const uch
     const float sum=simd_sum(acc);
     if (lane==0) output[output_index(p,group.y,col)]=epilogue(sum,bias,residual,p,group.y,col);
 }
+
+// Selected slots stay fixed within a K-step wave. Only head_finish changes their
+// stopped flags, between dispatches. The exit is uniform across the whole group.
+inline bool wave_done(device const DecodeState* states,device const uint* selection,uint rows) {
+    for (uint r=0;r<rows;++r) if (!states[selection[r]].stopped) return false;
+    return true;
+}
+
+// One simdgroup per row preserves rms_rows' exact FP32 reduction order.
+inline void cache_norm(device const float* x,device const float* gamma,threadgroup float* h,
+                       constant Dispatch& p,uint sg,uint lane) {
+    if (sg<p.rows) {
+        x+=sg*p.in_width;
+        h+=sg*p.in_width;
+        float v[32],sum=0;
+        #pragma unroll
+        for (uint j=0;j<32;++j) {
+            v[j]=x[lane+32*j];
+            sum+=v[j]*v[j];
+        }
+        const float scale=rsqrt(simd_sum(sum)/1024.0f+p.epsilon);
+        #pragma unroll
+        for (uint j=0;j<32;++j) h[lane+32*j]=(v[j]*scale)*gamma[lane+32*j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template<uint F,uint Rows,uint Width,typename Input>
+inline void low_dense(Input x,device const uchar* w,device const float* b,device const float* residual,
+                      device float* y,constant Dispatch& p,uint col,uint lane) {
+    if (col>=p.out_width) return;
+    w+=col*p.weight_stride;
+    float sums[Rows]={};
+    for (uint i=lane*4;i<(Width ? Width : p.in_width);i+=128) {
+        const auto wt=weight4<F,true>(w,i,lane);
+        for (uint r=0;r<Rows;++r) sums[r]+=dot(wt,load_x(x+r*p.in_width+i));
+    }
+    for (uint r=0;r<Rows;++r) {
+        const float sum=simd_sum(sums[r]);
+        if (!lane) y[r*p.out_width+col]=epilogue(sum,b,residual,p,r,col);
+    }
+}
+
+#define LOW_ARGS(I,J,K) device const DecodeState* states [[buffer(I)]],device const uint* selection [[buffer(J)]], \
+    constant Dispatch& p [[buffer(K)]],uint2 group [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]
+#define LOW_NORM \
+    if (wave_done(states,selection,p.rows)) return; \
+    threadgroup float h[4096]; \
+    cache_norm(x,gamma,h,p,sg,lane);
+#define LOW_ROWS(FN,F,X,W,...) \
+    switch (p.rows) { \
+    case 1: FN<F,1,W>(X,__VA_ARGS__); break; \
+    case 2: FN<F,2,W>(X,__VA_ARGS__); break; \
+    case 3: FN<F,3,W>(X,__VA_ARGS__); break; \
+    case 4: FN<F,4,W>(X,__VA_ARGS__); break; \
+    }
+#define LOW_FORMAT(NAME,F) \
+kernel void low_qkv_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
+    device const uchar* wq [[buffer(2)]],device const uchar* wk [[buffer(3)]],device const uchar* wv [[buffer(4)]], \
+    device float* q [[buffer(5)]],device float* k [[buffer(6)]],device float* v [[buffer(7)]],LOW_ARGS(8,9,10)) { \
+    LOW_NORM \
+    LOW_ROWS(qkv_dots,F,h,1024,wq,wk,wv,q,k,v,p,group,sg,lane) \
+} \
+kernel void low_gate_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
+    device const uchar* g [[buffer(2)]],device const uchar* u [[buffer(3)]],device const float* gb [[buffer(4)]], \
+    device const float* ub [[buffer(5)]],device float* y [[buffer(6)]],LOW_ARGS(7,8,9)) { \
+    LOW_NORM \
+    LOW_ROWS(gate_dots,F,h,1024,g,u,gb,ub,y,p,group,sg,lane) \
+} \
+kernel void low_cross_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
+    device const uchar* w [[buffer(2)]],device float* y [[buffer(3)]],LOW_ARGS(4,5,6)) { \
+    LOW_NORM \
+    LOW_ROWS(low_dense,F,h,1024,w,nullptr,nullptr,y,p,group.x*16+sg,lane) \
+} \
+kernel void low_dense_##NAME(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]], \
+    device const float* b [[buffer(2)]],device const float* res [[buffer(3)]],device float* y [[buffer(4)]],LOW_ARGS(5,6,7)) { \
+    if (wave_done(states,selection,p.rows)) return; \
+    LOW_ROWS(low_dense,F,x,0,w,b,res,y,p,group.x*4+sg,lane) \
+} \
+kernel void low_head_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
+    device const uchar* w [[buffer(2)]],device HeadItem* partial [[buffer(3)]],LOW_ARGS(4,5,6)) { \
+    LOW_NORM \
+    threadgroup HeadItem scratch[32]; \
+    LOW_ROWS(head_max_mv,F,h,1024,w,partial,p,group,sg,lane,scratch) \
+}
+LOW_FORMAT(q8_0,8)
+LOW_FORMAT(q4_0,2)
+#undef LOW_FORMAT
+#undef LOW_ARGS
+#undef LOW_NORM
+#undef LOW_ROWS

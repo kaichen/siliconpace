@@ -240,3 +240,38 @@ kernel void decode_self_pair(device const float* query [[buffer(0)]],device cons
         output[offset+simd*128+col]=mass>0 ? sum/mass : 0;
     }
 }
+
+// Same four contiguous partitions and merge order as decode_cross, using
+// the unrolled 128-wide score loop from the split path.
+kernel void decode_cross_128(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]],
+    device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]],
+    device float* output [[buffer(4)]],device const uint* selected [[buffer(5)]],
+    device const float* gamma [[buffer(6)]],constant Dispatch& p [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint slot=selected[group.y/p.origin],head=group.x,stripe=group.y*p.heads+head;
+    const uint n=state[slot].stopped ? 0 : slots[slot].frames;
+    const uint part=(n+3)/4,first=min(n,part*sg),last=min(n,first+part);
+    const auto k=reinterpret_cast<device const float*>(arena+slots[slot].cross_key)+head*128;
+    const auto v=reinterpret_cast<device const float*>(arena+slots[slot].cross_value)+head*128;
+    float peak=-INFINITY,mass=0,weighted[4]={};
+    full_cross_moments(q+stripe*128,k,v,gamma,p.flags,p.epsilon,p.heads*128,first,last,p.scale,lane,peak,mass,weighted);
+    threadgroup float stage[4*CrossPartial];
+    auto here=stage+sg*CrossPartial;
+    if (!lane) {here[0]=peak;here[1]=mass;}
+    for (uint i=0;i<4;++i) here[2+lane+i*32]=weighted[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    float maximum=-INFINITY,total=0,weights[4];
+    for (uint j=0;j<4;++j) maximum=max(maximum,stage[j*CrossPartial]);
+    for (uint j=0;j<4;++j) {
+        const float m=stage[j*CrossPartial+1];
+        weights[j]=m>0 ? exp(stage[j*CrossPartial]-maximum) : 0;
+        total+=m*weights[j];
+    }
+    for (uint i=lane;i<128;i+=32) {
+        float value=0;
+        for (uint j=0;j<4;++j) value+=weights[j]*stage[j*CrossPartial+2+i];
+        output[stripe*128+i]=total>0 ? value/total : 0;
+    }
+}

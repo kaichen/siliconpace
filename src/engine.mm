@@ -180,10 +180,20 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const auto kv_mode=bounded ? (c.nano_arena==4 ? KvMode::b4 : KvMode::b8) :
             pipes.default_q8_decode() && batch_limit>1 && !c.bench_families ? KvMode::f16 : KvMode::f32;
         Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode,c.materialize_logits);
-        const auto cross_max=decoder.cross_bytes(Encoder::time_rows(model.clip*model.rate/model.hop));
+        const auto cross_frames=adaptive ? AneEncoder::row_bucket : Encoder::time_rows(model.clip*model.rate/model.hop);
+        const auto cross_max=decoder.cross_bytes(cross_frames);
         const auto self_max=size_t(model.decoder.size())*std::min(model.max_ctx,model.max_length)*model.kv*4;
+        // Adaptive admission uploads directly into free decoder slots. Only
+        // the Metal lookahead path keeps a separate encoder pack of cross KV.
+        const auto cross_slots=adaptive ? batch_limit : batch_limit+enc_limit;
+        // Size for simultaneous prefill of every slot, including diagnostic
+        // logits. The extra MB covers slot tables, token IDs and alignment.
+        const size_t prefill_bytes=prompt.size()*(3*model.e+2*model.kv+2*model.u)*sizeof(float);
+        const size_t head_bytes=c.materialize_logits ? model.vocab*sizeof(float) : ((model.vocab+31)/32)*sizeof(HeadItem);
+        const size_t work_bytes=adaptive ? std::max<size_t>(20'000'000,
+            batch_limit*(prefill_bytes+head_bytes)+1'000'000) : 20'000'000;
         const size_t capacity=bounded ? 38'000'000 : compact ? std::max<size_t>(24'000'000,cross_max+self_max+1'250'000) :
-            std::max<size_t>(48'000'000,cross_max*(batch_limit+enc_limit)+self_max*batch_limit+20'000'000);
+            std::max<size_t>(48'000'000,cross_max*cross_slots+self_max*batch_limit+work_bytes);
         Arena arena(device,capacity,bounded);
         Encoder encoder(device,pipes,model,weights,!compact);
         const size_t folded=model.folded.size()*sizeof(float);

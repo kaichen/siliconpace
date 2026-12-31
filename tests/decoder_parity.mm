@@ -90,7 +90,19 @@ void fast_decode_logits_parity(const Device& device,const std::filesystem::path&
     CHECK(ref_json.find("\"decode_cross_fused\"")==std::string::npos);
     CHECK(fast_json.find("\"decode_self_pair\"")!=std::string::npos);
     CHECK(fast_json.find("\"decode_cross_fused\"")!=std::string::npos);
+    CHECK(fast_json.find("low_qkv_")==std::string::npos);
     compare_fast_logits("Full Q8_0 gen-step (fast paired_self+fused_cross vs ref)",ref_step,fast_step,0.05f);
+
+    // Use the real throughput pipelines with a single physical slot and FP32 KV.
+    Pipelines production(device,cache,&model,0,false,true);
+    Decoder generation(device,production,model,weights);
+    arena.rewind(keep);
+    auto expected=ref_dec.run(arena,cross,prefix,1,12);
+    arena.rewind(keep);
+    Counters counts(true);
+    auto actual=generation.run(arena,cross,prefix,8,12);
+    CHECK(actual.ids==expected.ids && actual.decisions==expected.decisions);
+    CHECK(counts.json().find("low_qkv_q8_0")!=std::string::npos);
 }
 void cross_feed_pages(const Device& device,const Pipelines& pipes,const std::filesystem::path& audio) {
     const auto path=root/"models/cohere-transcribe-2-nano-q4_k.gguf";

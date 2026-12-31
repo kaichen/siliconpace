@@ -120,6 +120,79 @@ void cache_quantization(const Device& dev,const Pipelines& pipes) {
     }
 }
 #endif
+// Compare all five generation projections bit-for-bit against separate FP32 RMS
+// and dot kernels. The last selected slot is live, even in a partially ended wave.
+void low_projections(const Device& d,const Pipelines& pipes,WeightType type) {
+    constexpr uint32_t width=1024,cols=35;
+    const auto stride=row_bytes(type,width);
+    auto w=d.shared(cols*stride);
+    auto* data=static_cast<uint8_t*>(w.contents());
+    const uint32_t block=type==WeightType::q8_0 ? 34 : 18;
+    for (uint32_t i=0;i<cols*stride;i+=block) {
+        const _Float16 scale=_Float16((1+i%13)*.0001f);
+        std::memcpy(data+i,&scale,2);
+        for (uint32_t j=2;j<block;++j) data[i+j]=uint8_t(i*23+j*17);
+    }
+    std::vector<float> input(width*4),g(width);
+    for (size_t i=0;i<input.size();++i) input[i]=float(int(i%41)-20)/31;
+    for (size_t i=0;i<g.size();++i) g[i]=float(i%29+1)/28;
+    auto x=copy(d,input),gamma=copy(d,g);
+    auto states=d.shared(5*sizeof(DecodeState)),selection=d.shared(4*sizeof(uint32_t));
+    auto* state=static_cast<DecodeState*>(states.contents());
+    auto* slots=static_cast<uint32_t*>(selection.contents());
+    for (uint32_t i=0;i<4;++i) slots[i]=4-i;
+    auto h=d.shared(width*4*4);
+    const size_t bytes=(4*cols+1)*4;
+    std::array<Buffer,7> ref,got;
+    for (auto* set:{&ref,&got}) for (auto& b:*set) b=d.shared(bytes);
+    for (uint32_t rows=1;rows<=4;++rows) {
+        Dispatch p{};
+        p.in_width=width;p.rows=rows;p.weight_stride=row_bytes(type,width);p.epsilon=1e-5f;
+        p.scale=.5f;p.keys=(cols+31)/32;p.origin=cols;p.extent=cols-2;
+        for (uint32_t i=0;i<5;++i) state[i].stopped=1;
+        state[slots[rows-1]].stopped=0;
+        for (auto* set:{&ref,&got}) for (auto b:*set) std::memset(b.contents(),0xa5,bytes);
+        auto run=[&](bool fused) {
+            Commands cmd(d,pipes);
+            auto& y=fused ? got : ref;
+            auto dispatch=[&](const char* name,std::initializer_list<Buffer> args,uint32_t threads=128) {
+                const bool head=threads==256;
+                const uint32_t tile=head ? 32 : fused && std::string_view(name)!="low_dense_" ? 16 : 4;
+                cmd.groups(projection_name(name,type),args,MTLSizeMake((p.out_width+tile-1)/tile,1,1),
+                           head ? 256 : tile*32,&p,sizeof(p));
+            };
+            p.flags=0;p.out_width=p.origin+2*p.extent;
+            if (fused) dispatch("low_qkv_",{x,gamma,w,w,w,y[0],y[1],y[2],states,selection});
+            else {
+                rms(cmd,x,gamma,h,rows,width,p.epsilon);
+                dispatch("decode_qkv_",{h,w,w,w,y[0],y[1],y[2]});
+            }
+            p.out_width=cols;
+            if (fused) dispatch("low_cross_",{x,gamma,w,y[3],states,selection});
+            else dispatch("decode_small_m_",{h,w,x,x,y[3]});
+            p.flags=3;
+            if (fused) {
+                dispatch("low_gate_",{x,gamma,w,w,x,gamma,y[4],states,selection});
+                dispatch("low_dense_",{x,w,gamma,x,y[5],states,selection});
+                dispatch("low_head_",{x,gamma,w,y[6],states,selection},256);
+            } else {
+                dispatch("decode_gate_up_",{h,w,w,x,gamma,y[4]});
+                dispatch("decode_small_m_",{x,w,gamma,x,y[5]});
+                dispatch("head_tile_max_",{h,w,y[6]},256);
+            }
+            cmd.finish();
+        };
+        run(false);run(true);
+        for (size_t i=0;i<got.size();++i) CHECK(!std::memcmp(ref[i].contents(),got[i].contents(),bytes));
+        state[slots[rows-1]].stopped=2;
+        for (auto b:got) std::memset(b.contents(),0xa5,bytes);
+        run(true);
+        for (auto b:got) {
+            const auto* data=static_cast<const uint8_t*>(b.contents());
+            CHECK(std::all_of(data,data+bytes,[](uint8_t v){return v==0xa5;}));
+        }
+    }
+}
 void gemms(const Device& d,const Pipelines& p) {
     constexpr uint32_t rows=33, k=256, out=9;
     std::vector<float> x(rows*k), reference(out*k);
@@ -168,6 +241,7 @@ void gemms(const Device& d,const Pipelines& p) {
                 reference[r*k+j]=value;
             }
         }
+        if (type==WeightType::q8_0 || type==WeightType::q4_0) low_projections(d,p,type);
         for (auto n:{1u,4u,9u,rows}) {
             // The 33rd row crosses both the 32-row Q8 projection tile and
             // the 16-row token head. Nine columns exercise both tail masks.
@@ -755,7 +829,10 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         gen_cmd.groups("decode_cross_fused",{qg,kv,map,state,selected,fused_gen_f32,q_gamma},gen_grid,128,&p,sizeof(p));
         gen_cmd.groups("decode_cross_f16",{qg,packed,half_map,state,fused_f16,selected,q_gamma},gen_grid,128,&p,sizeof(p));
         gen_cmd.groups("decode_cross_fused_f16",{qg,packed,half_map,state,selected,fused_gen_f16,q_gamma},gen_grid,128,&p,sizeof(p));
+        auto specialized=d.shared(qg.bytes);
+        gen_cmd.groups("decode_cross_128",{qg,kv,map,state,specialized,selected,q_gamma},gen_grid,128,&p,sizeof(p));
         gen_cmd.finish();
+        CHECK(std::memcmp(specialized.contents(),fused_f32.contents(),qg.bytes)==0);
         p.origin=saved_origin;
         CHECK(std::memcmp(unfused_f32.contents(),fused_f32.contents(),qg.bytes)==0);
         CHECK(std::memcmp(unfused_gen_f32.contents(),fused_gen_f32.contents(),qg.bytes)==0);
