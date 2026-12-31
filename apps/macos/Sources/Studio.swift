@@ -42,6 +42,20 @@ struct Project: Identifiable, Codable, Hashable {
     let elapsed: Double
     let voice: String?
     let aneJobs: Int?
+    let modelID: String?
+    let clean: Bool?
+
+    var hasSource: Bool { original.map(Locations.exists) == true }
+    func resolvedModelID() -> String? {
+        modelID ?? ModelSpec.all.first { $0.kind == .transcribe && $0.name == model }?.id
+    }
+    func inferredClean() -> Bool {
+        if let clean { return clean }
+        guard let data = try? Data(contentsOf: result.appendingPathComponent("run.json")),
+              let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return meta["transcript_mode"] as? String == "clean"
+    }
+
     var folder: URL { Locations.jobs.appendingPathComponent(id.uuidString) }
     var result: URL { folder.appendingPathComponent("Result") }
     var output: URL { result.appendingPathComponent(kind == .speech ? "speech.wav" : "transcript.txt") }
@@ -75,7 +89,17 @@ struct JobProgress {
     let index: Int
     let count: Int
     let started = Date()
+    let sourceProjectID: UUID?
     var cancelling = false
+
+    init(kind: ToolKind, title: String, modelID: String, index: Int, count: Int, sourceProjectID: UUID? = nil) {
+        self.kind = kind
+        self.title = title
+        self.modelID = modelID
+        self.index = index
+        self.count = count
+        self.sourceProjectID = sourceProjectID
+    }
 }
 
 enum DropInput {
@@ -143,6 +167,8 @@ enum DropInput {
     var message: String?
     var alert: String?
     var removal: Project?
+    var retranscribing: Project?
+    var benchmarkProjectID: UUID?
     var job: JobProgress?
     var recentSpeech: Project?
     var handoff: Project?
@@ -316,28 +342,52 @@ enum DropInput {
     func start() {
         guard ready, let kind = page.tool, let model = models.selected(kind) else { return }
         let inputs: [Media?] = kind == .transcribe ? files.map { $0 } : [nil]
+        run(inputs, model: model, pace: pace, language: kind == .speech ? spokenLanguage : asrLanguage, clean: clean)
+    }
+    func requestRetranscribe(_ item: Project) {
+        guard job == nil, item.kind == .transcribe, item.hasSource else { return }
+        retranscribing = item
+    }
+    func retranscribe(_ item: Project, model: ModelSpec, pace: Pace, language: String, clean: Bool) {
+        guard job == nil, item.kind == .transcribe else { return }
+        retranscribing = nil
+        guard let url = item.original, Locations.exists(url) else {
+            alert = "原音频文件不存在或已移动，无法重新转录。"
+            return
+        }
+        guard model.kind == .transcribe, models.available.contains(model.id) else { return }
+        run([Media(url: url)], model: model, pace: pace, language: language, clean: clean, source: item)
+    }
+    private func run(_ inputs: [Media?], model: ModelSpec, pace resource: Pace, language: String,
+                     clean: Bool, source: Project? = nil) {
+        let kind = model.kind
         let text = draft
         let selectedVoice = voice
         let style = instruction
         let mode = clean ? "clean" : "verbatim"
-        let language = kind == .speech ? spokenLanguage : asrLanguage
-        let resource = pace
         let ane = useANE
         let initialPage = page
         let name = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(22)).components(separatedBy: .newlines)[0]
-        job = JobProgress(kind: kind, title: inputs.first.flatMap { $0 }?.name ?? name,
-                          modelID: model.id, index: 1, count: inputs.count)
+        func progress(_ i: Int) -> JobProgress {
+            let title: String
+            if let source { title = source.title }
+            else if let media = inputs[i] {
+                title = projects.first { $0.kind == .speech && $0.output == media.url }?.title ?? media.name
+            } else { title = name }
+            return JobProgress(kind: kind, title: title, modelID: model.id, index: i + 1,
+                               count: inputs.count, sourceProjectID: source?.id)
+        }
+        let first = progress(0)
+        job = first
         task = Task {
             var last: Project?
             var failures = [String]()
             defer { job = nil; task = nil }
             for (i, media) in inputs.enumerated() {
                 guard !Task.isCancelled else { break }
-                let title: String
-                if let media {
-                    title = projects.first { $0.kind == .speech && $0.output == media.url }?.title ?? media.name
-                } else { title = name }
-                job = JobProgress(kind: kind, title: title, modelID: model.id, index: i + 1, count: inputs.count)
+                let current = i == 0 ? first : progress(i)
+                job = current
+                let title = current.title
                 let id = UUID()
                 let folder = Locations.jobs.appendingPathComponent(id.uuidString)
                 let result = folder.appendingPathComponent("Result")
@@ -389,11 +439,12 @@ enum DropInput {
                     let finished = Project(id: id, kind: kind, title: title, date: started, original: media?.url,
                         model: model.name, language: language, pace: resource, duration: duration,
                         elapsed: Date().timeIntervalSince(started), voice: meta?["voice"] as? String,
-                        aneJobs: encoder?["coreml_jobs"] as? Int)
+                        aneJobs: encoder?["coreml_jobs"] as? Int, modelID: model.id,
+                        clean: kind == .transcribe ? clean : nil)
                     guard Locations.exists(finished.output) else { throw PaceError("未能读取输出文件。") }
                     try finished.save()
                     projects.insert(finished, at: 0)
-                    if let media { files.removeAll { $0.url == media.url } }
+                    if let media, source == nil { files.removeAll { $0.url == media.url } }
                     if kind == .speech && draft == text {
                         renderedVoice = selectedVoice
                         renderedStyle = style
@@ -405,10 +456,13 @@ enum DropInput {
                     if !Task.isCancelled { failures.append("\(title) · \(error.localizedDescription)") }
                 }
             }
-            if Task.isCancelled { notice("已取消，保留已完成的项目") }
+            if Task.isCancelled { notice(source == nil ? "已取消，保留已完成的项目" : "已取消重新转录") }
             else if !failures.isEmpty { alert = failures.prefix(2).joined(separator: "\n") }
             else if let last {
-                if page == initialPage && kind == .transcribe && files.isEmpty { page = .project(last.id) }
+                if let source {
+                    if page == .project(source.id) { page = .project(last.id) }
+                    else { notice("重新转录完成 · 已存入最近项目") }
+                } else if page == initialPage && kind == .transcribe && files.isEmpty { page = .project(last.id) }
                 else if page != initialPage { notice("\(kind.title)完成 · 已存入最近项目") }
             }
         }

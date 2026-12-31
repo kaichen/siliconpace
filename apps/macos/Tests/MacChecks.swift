@@ -1,5 +1,6 @@
 // Test-only entry point, never linked in the regular bundle.
 import AppKit
+import AVFoundation
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
@@ -23,6 +24,7 @@ enum MacChecks {
                 case "layout": try await layout(studio, window)
                 case "install": try await install(studio, window)
                 case "workflow": try await workflow(studio, window)
+                case "retranscribe": try await retranscribe(studio, window)
                 case "service": try await service(studio, window)
                 case "recovery": try await recovery(studio, window)
                 case "batch": try await batch(studio, window)
@@ -37,6 +39,7 @@ enum MacChecks {
             studio.alert = nil
             studio.models.problem = nil
             studio.showingSetup = false
+            studio.retranscribing = nil
             studio.shutdown()
             NSApp.terminate(nil)
         }
@@ -160,6 +163,12 @@ enum MacChecks {
         guard let speech = app.recentSpeech else { throw PaceError("Missing speech result") }
         try require(Locations.size(speech.output) > 44100 && speech.pace == .eco, "Invalid WAV")
         try await shot("speech-ready", window)
+        guard let metrics = speech.benchmark(), metrics.rtf != nil, metrics.speedMultiplier != nil,
+              metrics.totalSeconds > 0, metrics.generationSeconds != nil, metrics.metalBytes != nil,
+              metrics.batchCount != nil else { throw PaceError("Missing speech metrics") }
+        app.page = .project(speech.id)
+        app.benchmarkProjectID = speech.id
+        try await shot("speech-benchmark", window)
         let player = Playback()
         player.load(speech.output)
         try await until("waveform") { !player.levels.isEmpty || player.unavailable }
@@ -214,6 +223,113 @@ enum MacChecks {
         app.sendToSpeech(item)
         try require(app.draft == item.text().trimmingCharacters(in: .whitespacesAndNewlines), "Duplicated project text")
         try item.text().write(to: output.appendingPathComponent("transcript.txt"), atomically: true, encoding: .utf8)
+    }
+
+    static func shortAudio() throws -> URL {
+        if let path = environment["PACE_TEST_SHORT"] { return URL(fileURLWithPath: path) }
+        guard let url = Locations.project?.appendingPathComponent("data/zh_2m.wav") else {
+            throw PaceError("Missing audio fixture")
+        }
+        let source = try AVAudioFile(forReading: url)
+        let format = source.processingFormat
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(format.sampleRate * 4))
+        else { throw PaceError("Cannot allocate audio buffer") }
+        try source.read(into: buffer, frameCount: buffer.frameCapacity)
+        let clip = output.appendingPathComponent("short.wav")
+        try AVAudioFile(forWriting: clip, settings: source.fileFormat.settings).write(from: buffer)
+        return clip
+    }
+
+    static func retranscribe(_ app: Studio, _ window: NSWindow) async throws {
+        let clip = try shortAudio()
+        app.page = .transcribe
+        app.models.recognition = "nano"
+        app.pace = .eco
+        app.clean = false
+        app.receive([clip])
+        app.start()
+        try await until("initial ASR", limit: 120) { app.job == nil }
+        guard let first = app.selected, first.modelID == "nano", first.pace == .eco, first.clean == false,
+              let target = app.models.installed(.transcribe).first(where: { $0.id == "full" })
+                ?? app.models.selected(.transcribe) else { throw PaceError(app.alert ?? "Missing initial project") }
+        let originalText = first.text()
+        let before = app.projects
+        let queue = [Media(url: clip), Media(url: output.appendingPathComponent("export.wav"))]
+        app.files = queue
+        app.pace = .balanced
+        app.models.recognition = "nano"
+        app.asrLanguage = "en"
+        app.clean = false
+        func checkWorkspace() throws {
+            try require(app.files == queue && app.pace == .balanced && app.models.recognition == "nano"
+                        && app.asrLanguage == "en" && !app.clean, "Changed workspace")
+        }
+
+        window.appearance = NSAppearance(named: .aqua)
+        app.requestRetranscribe(first)
+        try await until("retranscribe sheet", limit: 5) { window.attachedSheet != nil }
+        guard let sheet = window.attachedSheet else { throw PaceError("Missing sheet") }
+        sheet.appearance = NSAppearance(named: .aqua)
+        try await shot("retranscribe-sheet", sheet)
+        sheet.appearance = NSAppearance(named: .darkAqua)
+        try await shot("retranscribe-sheet-dark", sheet)
+        app.retranscribe(first, model: target, pace: .max, language: "zh", clean: true)
+        try require(app.inUse(target) && app.job?.sourceProjectID == first.id, "Wrong active job")
+        try checkWorkspace()
+        try await shot("retranscribe-progress", window)
+        try await until("retranscription", limit: 120) { app.job == nil }
+        guard let second = app.projects.first, app.selected?.id == second.id, second.id != first.id,
+              app.projects.dropFirst().elementsEqual(before), second.original == clip, second.language == "zh",
+              second.pace == .max, second.model == target.name, second.modelID == target.id, second.clean == true,
+              !second.text().isEmpty, !second.segments().isEmpty, Project.readAll().contains(second)
+        else { throw PaceError(app.alert ?? "Wrong re-transcription result") }
+        try checkWorkspace()
+        guard let run = second.benchmark(), run.rtf != nil, run.speedMultiplier != nil, run.totalSeconds > 0,
+              run.decodeMS != nil, run.peakBytes != nil, run.tokensPerSecond != nil
+        else { throw PaceError("Missing ASR metrics") }
+        let sparse = RunBenchmark(second, ["timing_ms": ["total": 0, "decode": 0], "pcm_samples": 0,
+                                           "pace": ["gpu_watts": NSNull(), "dcs_gbps": NSNull()]])
+        try require(sparse.speedMultiplier == nil && sparse.rtf == nil && sparse.tokensPerSecond == nil
+                    && sparse.gpuWatts == nil && sparse.bandwidth == nil, "Invalid benchmark fallback")
+        try await shot("retranscribe-result", window)
+        app.benchmarkProjectID = second.id
+        try await shot("retranscribe-benchmark", window)
+        window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 865, height: 585)), display: true)
+        window.appearance = NSAppearance(named: .darkAqua)
+        try await shot("retranscribe-benchmark-small", window)
+        app.benchmarkProjectID = nil
+        try await shot("retranscribe-result-small", window)
+        app.page = .recent
+        try await shot("retranscribe-recent", window)
+
+        let fm = FileManager.default
+        let folders = try Set(fm.contentsOfDirectory(atPath: Locations.jobs.path))
+        app.page = .project(first.id)
+        app.retranscribe(first, model: target, pace: .max, language: "zh", clean: true)
+        try await pause(0.05)
+        app.stop()
+        try await until("cancel retranscription") { app.job == nil }
+        try require(app.message == "已取消重新转录" && app.projects == [second] + before && app.alert == nil
+                    && first.text() == originalText && Project.readAll().contains(first), "Cancellation changed history")
+        try require(try Set(fm.contentsOfDirectory(atPath: Locations.jobs.path)) == folders, "Partial project left behind")
+        try checkWorkspace()
+
+        app.page = .recent
+        app.retranscribe(first, model: target, pace: .balanced, language: "zh", clean: false)
+        try await until("background retranscription", limit: 120) { app.job == nil }
+        try require(app.page == .recent && app.message == "重新转录完成 · 已存入最近项目"
+                    && app.projects.count == before.count + 2, "Background completion changed pages")
+        try checkWorkspace()
+
+        guard var old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(second)) as? [String: Any]
+        else { throw PaceError("Missing project metadata") }
+        old["modelID"] = nil
+        old["clean"] = nil
+        old["original"] = output.appendingPathComponent("missing.wav").absoluteString
+        let legacy = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: old))
+        try require(legacy.resolvedModelID() == target.id && legacy.inferredClean(), "Legacy settings lost")
+        app.retranscribe(legacy, model: target, pace: .max, language: "zh", clean: true)
+        try require(app.job == nil && app.alert == "原音频文件不存在或已移动，无法重新转录。", "Missing source accepted")
     }
 
     static func service(_ app: Studio, _ window: NSWindow) async throws {

@@ -99,6 +99,9 @@ struct RootView: View {
             }
         }.navigationSplitViewStyle(.balanced)
             .sheet(isPresented: $app.showingSetup) { SetupSheet().environment(studio) }
+            .sheet(item: $app.retranscribing) { item in
+                RetranscribeSheet(item: item).environment(studio)
+            }
             .alert("无法完成操作", isPresented: Binding(
                 get: { app.alert != nil || app.models.problem != nil },
                 set: { if !$0 { app.alert = nil; app.models.problem = nil } })
@@ -187,21 +190,27 @@ struct Sidebar: View {
                 let limit = max(0, min(8, Int((frame.size.height - 300) / 33)))
                 VStack(alignment: .leading, spacing: 3) {
                     group("工作台")
-                    entry(.transcribe, "音频转录", "waveform", active: app.job?.kind == .transcribe)
+                    entry(.transcribe, "音频转录", "waveform", active: app.job?.kind == .transcribe && app.job?.sourceProjectID == nil)
                     entry(.speech, "语音合成", "speaker.wave.2", active: app.job?.kind == .speech)
                     group("管理").padding(.top, 18)
                     entry(.models, "模型库", "shippingbox", active: app.models.current != nil)
                     entry(.service, "本地服务", "server.rack")
                     group("资料库").padding(.top, 18)
                     entry(.recent, "最近项目", "clock")
-                    ForEach(app.projects.prefix(limit)) { item in
-                        entry(.project(item.id), item.title, item.kind == .transcribe ? "doc.text" : "waveform", compact: true)
-                            .help(item.title).contextMenu { ProjectMenu(project: item) }
+                    let recent = app.projects.prefix(limit)
+                    ForEach(recent) { item in
+                        let duplicate = recent.contains { $0.id != item.id && $0.title == item.title && $0.kind == item.kind }
+                        let summary = item.title + " · " + item.model + " · " + item.pace.title
+                        entry(.project(item.id), duplicate ? summary : item.title,
+                              item.kind == .transcribe ? "doc.text" : "waveform", compact: true)
+                            .help(summary).contextMenu { ProjectMenu(project: item) }
                     }
                 }.padding(.horizontal, 11).padding(.top, 10).padding(.bottom, 14)
             }
             if let job = app.job {
-                Button { app.page = job.kind == .speech ? .speech : .transcribe } label: {
+                Button {
+                    app.page = job.sourceProjectID.map { .project($0) } ?? (job.kind == .speech ? .speech : .transcribe)
+                } label: {
                     HStack(spacing: 9) {
                         ProgressView().controlSize(.small)
                         Text(job.title).font(.callout).lineLimit(1)

@@ -154,7 +154,8 @@ struct PrimaryAction: View {
         if let job = studio.job {
             HStack {
                 ProgressView().controlSize(.small)
-                Text(job.cancelling ? "正在取消" : (job.kind == .speech ? "正在合成" : "正在转录"))
+                Text(job.cancelling ? "正在取消" : job.sourceProjectID != nil ? "正在重新转录" :
+                     job.kind == .speech ? "正在合成" : "正在转录")
                 if job.count > 1 { Text("\(job.index)/\(job.count)").monospacedDigit() }
                 TimelineView(.periodic(from: job.started, by: 1)) { context in
                     Text(Format.time(context.date.timeIntervalSince(job.started)))

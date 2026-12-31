@@ -71,7 +71,7 @@ struct TranscribeWorkspace: View {
                                         }.font(.callout).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    if app.job?.kind == .transcribe && app.files.first == file { ProgressView().controlSize(.small) }
+                                    if app.job?.kind == .transcribe && app.job?.sourceProjectID == nil && app.files.first == file { ProgressView().controlSize(.small) }
                                     Button {
                                         if focus == file.url { focus = nil }
                                         app.files.removeAll { $0.id == file.id }
@@ -99,12 +99,7 @@ struct TranscribeWorkspace: View {
                 ModelChoice(kind: .transcribe)
                 if !app.files.isEmpty {
                     Divider().padding(.leading, 50)
-                    Preference("转录风格", "text.alignleft") {
-                        Picker("转录风格", selection: $app.clean) {
-                            Text("逐字转录").tag(false)
-                            Text("整理口语").tag(true)
-                        }.pickerStyle(.segmented).labelsHidden().frame(width: 169)
-                    }
+                    TranscriptStyle(clean: $app.clean)
                 }
             }.disabled(app.job?.kind == .transcribe)
             if !app.files.isEmpty {
@@ -261,10 +256,100 @@ struct SpeechWorkspace: View {
     }
 }
 
+private struct TranscriptStyle: View {
+    @Binding var clean: Bool
+    var body: some View {
+        Preference("转录风格", "text.alignleft") {
+            Picker("转录风格", selection: $clean) {
+                Text("逐字转录").tag(false)
+                Text("整理口语").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 169)
+        }
+    }
+}
+
+struct RetranscribeSheet: View {
+    @Environment(Studio.self) private var studio
+    let item: Project
+    @State private var modelID: String?
+    @State private var pace: Pace
+    @State private var language: String
+    @State private var clean: Bool
+
+    init(item: Project) {
+        self.item = item
+        _modelID = State(initialValue: item.resolvedModelID())
+        _pace = State(initialValue: item.pace)
+        _language = State(initialValue: item.language)
+        _clean = State(initialValue: item.inferredClean())
+    }
+
+    private func manageModels() {
+        studio.retranscribing = nil
+        studio.page = .models
+    }
+
+    var body: some View {
+        let installed = studio.models.installed(.transcribe)
+        let model = installed.first { $0.id == modelID } ?? studio.models.selected(.transcribe) ?? installed.first
+        VStack(alignment: .leading, spacing: 16) {
+            Text("重新转录").font(.title.weight(.semibold))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.title).font(.headline).lineLimit(1).truncationMode(.middle).help(item.title)
+                Text("上次：\(item.model) · \(item.pace.title) · \(item.elapsed, specifier: "%.1f") 秒")
+                    .foregroundStyle(.secondary)
+            }
+            Panel {
+                Preference("转录模型", "cpu") {
+                    if let model {
+                        Menu {
+                            ForEach(installed) { spec in
+                                Button { modelID = spec.id } label: {
+                                    if spec.id == model.id { Label(spec.name, systemImage: "checkmark") }
+                                    else { Text(spec.name) }
+                                }
+                            }
+                            Divider()
+                            Button("管理模型…", action: manageModels)
+                        } label: {
+                            MenuLabel(value: model.name)
+                        }.buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("转录模型")
+                    } else {
+                        Button("前往模型库安装…", action: manageModels).buttonStyle(.link)
+                    }
+                }
+                Divider().padding(.leading, 50)
+                Preference("资源档位", "gauge.with.dots.needle.50percent", hint: pace.detail) {
+                    Picker("资源档位", selection: $pace) {
+                        ForEach(Pace.allCases) { Text($0.title).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 169)
+                }
+                Divider().padding(.leading, 50)
+                Preference("识别语言", "globe") {
+                    ChoiceMenu("识别语言", options: Languages.input, selected: $language)
+                }
+                Divider().padding(.leading, 50)
+                TranscriptStyle(clean: $clean)
+            }
+            Text("将保留原有记录并生成新的转录项目，不影响当前工作台设置。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { studio.retranscribing = nil }.keyboardShortcut(.cancelAction)
+                Button("开始重新转录") {
+                    if let model { studio.retranscribe(item, model: model, pace: pace, language: language, clean: clean) }
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(model == nil || studio.job != nil || !item.hasSource)
+            }.controlSize(.large)
+        }.padding(24).frame(width: 512)
+    }
+}
+
 struct ProjectView: View {
     @Environment(Studio.self) private var studio
     let item: Project
     @State private var text = ""
+    @State private var benchmark: RunBenchmark?
     @State private var rows = [Segment]()
     @State private var segmented = false
     @State private var player = Playback()
@@ -277,20 +362,25 @@ struct ProjectView: View {
                     Text("·").foregroundStyle(.secondary)
                     Text(item.model).foregroundStyle(.secondary)
                     Spacer()
-                    ViewThatFits(in: .horizontal) {
+                    if studio.job?.sourceProjectID == item.id {
+                        PrimaryAction(kind: .transcribe)
+                    } else {
                         HStack(spacing: 6) {
                             Text(item.pace.title)
                             if item.kind == .transcribe {
                                 Text((item.aneJobs ?? 0) > 0 ? "· ANE + GPU" : "· GPU")
                             }
-                            Text("· \(item.elapsed, specifier: "%.1f") 秒")
-                        }
-                        Text("\(item.elapsed, specifier: "%.1f") 秒")
-                    }.font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            if benchmark == nil { Text("· \(item.elapsed, specifier: "%.1f") 秒") }
+                        }.font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                 }.padding(.horizontal, 18).padding(.vertical, 13)
                 if let file = item.audio {
                     Divider()
                     PlayerBar(url: file, player: player)
+                }
+                if let benchmark {
+                    Divider()
+                    BenchmarkView(item: item, run: benchmark)
                 }
             }
             Panel {
@@ -325,11 +415,20 @@ struct ProjectView: View {
                     }
                 }
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button { NSWorkspace.shared.activateFileViewerSelecting([item.output]) } label: {
-                    Label("在访达中显示", systemImage: "folder")
-                }
+                    ViewThatFits(in: .horizontal) {
+                        Label("在访达中显示", systemImage: "folder")
+                        Image(systemName: "folder")
+                    }
+                }.help("在访达中显示").accessibilityLabel("在访达中显示")
                 Spacer()
+                if item.kind == .transcribe {
+                    Button("重新转录…") { studio.requestRetranscribe(item) }
+                        .disabled(studio.job != nil || !item.hasSource)
+                        .help(!item.hasSource ? "原音频文件不存在或已移动，无法重新转录。" :
+                              studio.job != nil ? "请等待当前任务结束" : "选择模型和资源档位，生成新项目")
+                }
                 Button {
                     studio.sendToSpeech(item)
                 } label: {
@@ -342,6 +441,7 @@ struct ProjectView: View {
         }.task(id: item.id) {
             text = item.text().trimmingCharacters(in: .whitespacesAndNewlines)
             rows = item.segments()
+            benchmark = item.benchmark()
         }
     }
 }
@@ -358,7 +458,7 @@ struct RecentView: View {
                         Image(systemName: item.kind.symbol).foregroundStyle(.tint).font(.title3).frame(width: 28)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(item.title).font(.headline).lineLimit(1)
-                            Text(item.model + "  ·  " + Format.time(item.duration)).font(.callout).foregroundStyle(.secondary)
+                            Text(item.model + "  ·  " + item.pace.title + "  ·  " + Format.time(item.duration)).font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Text(item.date, format: .dateTime.month().day().hour().minute()).foregroundStyle(.secondary)
@@ -375,6 +475,10 @@ struct ProjectMenu: View {
     let project: Project
     var body: some View {
         Button("打开项目") { studio.page = .project(project.id) }
+        if project.kind == .transcribe {
+            Button("重新转录…") { studio.requestRetranscribe(project) }
+                .disabled(studio.job != nil || !project.hasSource)
+        }
         Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([project.output]) }
         Button("导出…") { studio.export(project) }
         Divider()
