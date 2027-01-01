@@ -1,0 +1,4 @@
+#pragma once
+inline constexpr char translation_shader[] = R"metal(
+@TRANSLATE_SHADER@
+)metal";

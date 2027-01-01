@@ -127,7 +127,7 @@ ExternalProject_Add(pace_mp3
 # transport dependencies, and writes all build products under the CMake tree.
 set(PACEAPI_SCRATCH "${CMAKE_CURRENT_BINARY_DIR}/paceapi-swift")
 add_custom_target(paceapi
-    DEPENDS pacetranscribe pacespeech pace_mp3
+    DEPENDS pacetranscribe pacespeech pacetranslate pace_mp3
     COMMAND "${CMAKE_COMMAND}" -E env "LAME_ROOT=${MP3_PREFIX}" xcrun swift build --package-path "${CMAKE_CURRENT_SOURCE_DIR}/apps/paceapi"
             --scratch-path "${PACEAPI_SCRATCH}" --only-use-versions-from-resolved-file
             -c release -Xswiftc -Osize --product paceapi
@@ -148,6 +148,7 @@ add_custom_target(siliconpace_mac
     USES_TERMINAL VERBATIM)
 
 include(CTest)
+add_subdirectory(src/translate)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()

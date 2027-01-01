@@ -47,12 +47,17 @@ struct Reply {
 
 enum Route {
     case immediate(Reply)
-    case audio(speech: Bool)
+    case inference(Endpoint)
+}
+
+enum Endpoint {
+    case speech, transcription, translation
 }
 
 final class Service: @unchecked Sendable {
     let engines: Engines
     let timeoutMS: Int
+    private let loopback: Bool
     private let bearer: [UInt8]
     private let page: Reply
     private let models: Reply
@@ -65,6 +70,7 @@ final class Service: @unchecked Sendable {
     private let lane = DispatchQueue(label: "siliconpace.inference", qos: .userInitiated)
 
     init(options: Options, key: String) throws {
+        loopback = options.host.hasPrefix("127.")
         engines = options.engines
         timeoutMS = options.timeoutMS
         bearer = Array(("Bearer " + key).utf8)
@@ -119,10 +125,18 @@ final class Service: @unchecked Sendable {
             throw APIError(401, "Invalid or missing API key.")
         }
         if head.method == .GET && path == "/v1/models" { return .immediate(models) }
+        if loopback && path == "/v1/translate/status" {
+            guard head.method == .GET else { throw APIError(405, "GET required.") }
+            return .immediate(try .json(engines.translation.status()))
+        }
+        if loopback && path == "/v1/translate" {
+            guard head.method == .POST else { throw APIError(405, "POST required.") }
+            return .inference(.translation)
+        }
         let speech = path == "/v1/audio/speech"
         guard speech || path == "/v1/audio/transcriptions" else { throw APIError(404, "Unknown API endpoint.") }
         guard head.method == .POST else { throw APIError(405, "POST required.") }
-        return .audio(speech: speech)
+        return .inference(speech ? .speech : .transcription)
     }
 
     // Only inference is serialized. Different jobs may upload, transcode and send
@@ -150,27 +164,27 @@ func temporaryDirectory() throws -> URL {
 
 // One request owns its upload, cancellation and inference admission. Releasing
 // a connection cannot free a slot until the worker has actually stopped.
-final class AudioJob: @unchecked Sendable {
+final class InferenceJob: @unchecked Sendable {
     let cancel = Cancellation()
     let body: RequestBody
     let channel: Channel
     let head: HTTPRequestHead
     private let service: Service
-    let speech: Bool
+    let endpoint: Endpoint
     private let directory: URL
     private let receiving = ticks()
     private(set) var started = false  // channel event loop only
 
-    init(service: Service, speech: Bool, channel: Channel, head: HTTPRequestHead) throws {
+    init(service: Service, endpoint: Endpoint, channel: Channel, head: HTTPRequestHead) throws {
         try service.reserve()
         self.service = service
         self.channel = channel
         self.head = head
-        self.speech = speech
+        self.endpoint = endpoint
         do {
             directory = try temporaryDirectory()
             do {
-                body = try RequestBody(speech: speech, contentType: head.headers.first(name: "content-type") ?? "",
+                body = try RequestBody(jsonBody: endpoint != .transcription, contentType: head.headers.first(name: "content-type") ?? "",
                                        contentLength: head.headers.first(name: "content-length").flatMap(Int.init),
                                        directory: directory)
             } catch {
@@ -210,7 +224,16 @@ final class AudioJob: @unchecked Sendable {
     func run() throws -> Reply? {
         try cancel.check()
         let engines = service.engines
-        if speech {
+        if endpoint == .translation {
+            let request = try body.finishJSON()
+            let (value, timing) = try service.infer(cancel) { _, _ in
+                try engines.translation.run(request, cancel: cancel)
+            }
+            var reply = try Reply.json(value)
+            reply.headers["Server-Timing"] = timing
+            return reply
+        }
+        if endpoint == .speech {
             let req = try body.finishSpeech()
             var headers = ["Content-Type": mimeTypes[req.format]!, "X-SiliconPace-Model": "pacespeech"]
             if req.stream {

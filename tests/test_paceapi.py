@@ -98,6 +98,45 @@ class PaceAPI(unittest.TestCase):
                 time.sleep(0.02)
         self.fail("PaceAPI startup timed out")
 
+    def test_translation(self):
+        shutil.copy(ROOT / "build/pacetranslate", self.root / "build")
+        models = self.root / "empty"
+        self.start("--translate-models-dir", str(models))
+        path = "/v1/translate"
+        self.request(path + "/status", auth="", status=401)
+        self.request(path, b"{}", auth="", status=401)
+        self.request(path, status=405)
+        self.request(path, b"{}", content="text/plain", status=415)
+        state = json.loads(self.request(path + "/status")[1])
+        self.assertFalse(state["ready"])
+        self.assertEqual(state["models_dir"], str(models))
+        self.assertEqual(state["pace"], "balanced")
+        self.assertIn(state["backend"], ("cpu", "metal"))
+        base = dict(src="en", tgt="zh", text="Hello")
+        for changes in [dict(beam=True), dict(beam=3), dict(ctrl_mask=-1), dict(is_html=1),
+                        dict(texts=["one"]), dict(src="../en"), dict(pace="fast"), dict(id=123)]:
+            self.request(path, json.dumps(base | changes), status=400)
+        self.request(path, json.dumps(base), status=503)
+
+    @unittest.skipUnless(os.environ.get("TINYTRANSLATE_MODELS_DIR"), "No local translation packs")
+    def test_translation_real(self):
+        shutil.copy(ROOT / "build/pacetranslate", self.root / "build")
+        self.start()
+        path = "/v1/translate"
+        state = json.loads(self.request(path + "/status")[1])
+        self.assertTrue(state["ready"])
+        self.assertIn("en", state["sources"])
+        self.assertIn("zh", state["targets"])
+        payload = dict(src="en", tgt="zh", text="Hello, world!", pace="max")
+        headers, data = self.request(path, json.dumps(payload))
+        self.assertIn("Server-Timing", headers)
+        self.assertEqual(json.loads(data)["translation"], "你好，世界！")
+        batch = dict(src="en", tgt="zh", texts=["Cancel", "", "<code>user_id</code>", "Cancel"],
+                     beam=2, ctrl_mask=4, is_html=True)
+        reply = json.loads(self.request(path, json.dumps(batch))[1])
+        self.assertEqual(reply["pace"], "balanced")
+        self.assertEqual(reply["translations"], ["取消", "", "<code>user_id</code>", "取消"])
+
     def jobs(self):
         path = self.root / "jobs.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []

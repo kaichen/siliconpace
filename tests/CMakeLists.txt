@@ -85,3 +85,17 @@ add_test(NAME pacespeech_runtime COMMAND Python3::Interpreter -B
     "${CMAKE_CURRENT_SOURCE_DIR}/test_speech_native.py" $<TARGET_FILE:pacespeech>
     "${PROJECT_SOURCE_DIR}/models/ming-3.0-tts-0.5b")
 set_tests_properties(pacespeech_runtime PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 210)
+
+foreach(mode missing runtime)
+    add_test(NAME translate_${mode} COMMAND Python3::Interpreter -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_pacetranslate.py" $<TARGET_FILE:pacetranslate> ${mode})
+    set_tests_properties(translate_${mode} PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+endforeach()
+
+add_executable(translate_metal translate_metal.mm ../src/translate/metal.mm)
+target_include_directories(translate_metal PRIVATE ../src/translate "${PROJECT_BINARY_DIR}/src/translate")
+target_compile_options(translate_metal PRIVATE -fobjc-arc -Wall -Wextra)
+target_link_libraries(translate_metal PRIVATE ${FOUNDATION} ${METAL})
+add_test(NAME translate_metal COMMAND translate_metal)
+set_tests_properties(translate_metal PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)

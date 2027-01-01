@@ -5,7 +5,7 @@ import Security
 struct Options {
     static let help = """
     PaceAPI [--host IP] [--port PORT] [--key-file FILE] [--ane-model-dir DIR]
-            [--asr-model FILE] [--speech-model DIR] [--speech-precision q8|q4]
+            [--translate-models-dir DIR] [--asr-model FILE] [--speech-model DIR] [--speech-precision q8|q4]
             [--pace eco|balanced|max] [--batch-size auto|1|2|4] [--timeout-ms MS] [--check]
     Local fallback (stdin → stdout, no listener):
             --direct speech --format opus|mp3
@@ -25,7 +25,7 @@ struct Options {
 
     init(_ arguments: [String]) throws {
         let supported: Set<String> = ["host", "port", "key-file", "ane-model-dir", "asr-model", "speech-model",
-                                      "speech-precision", "pace", "batch-size", "timeout-ms", "direct", "format", "language"]
+                                      "translate-models-dir", "speech-precision", "pace", "batch-size", "timeout-ms", "direct", "format", "language"]
         var options: [String: String] = [:]
         var args = arguments.makeIterator()
         var validate = false
@@ -73,7 +73,9 @@ struct Options {
         key = path("key-file") ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".config/siliconpace/api.key")
         engines = Engines(root: root, asrModel: path("asr-model") ?? root.appendingPathComponent("models/cohere-transcribe-2-q8_0.gguf"),
                           speechModel: path("speech-model") ?? root.appendingPathComponent("models/ming-3.0-tts-0.5b"),
-                          precision: precision, pace: pace, batchSize: batch, aneDir: path("ane-model-dir"))
+                          precision: precision, pace: pace, batchSize: batch, aneDir: path("ane-model-dir"),
+                          translateDir: path("translate-models-dir") ??
+                              ProcessInfo.processInfo.environment["TINYTRANSLATE_MODELS_DIR"].map { URL(fileURLWithPath: $0) })
     }
 
     func validateServer() throws -> String {

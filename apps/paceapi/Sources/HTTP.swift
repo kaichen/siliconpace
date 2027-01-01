@@ -12,7 +12,7 @@ private final class Connection: ChannelInboundHandler, @unchecked Sendable {
     private var closing = false
     private var request: HTTPRequestHead?
     private var response: Reply?
-    private var job: AudioJob?
+    private var job: InferenceJob?
     private var timer: Scheduled<Void>?
     private var deadline = NIODeadline.distantFuture
     private var writes = 0
@@ -63,8 +63,8 @@ private final class Connection: ChannelInboundHandler, @unchecked Sendable {
                 switch try service.route(head) {
                 case .immediate(let reply):
                     response = reply
-                case .audio(let speech):
-                    job = try AudioJob(service: service, speech: speech, channel: channel, head: head)
+                case .inference(let endpoint):
+                    job = try InferenceJob(service: service, endpoint: endpoint, channel: channel, head: head)
                 }
                 if head.headers.first(name: "expect")?.lowercased() == "100-continue" {
                     let response = HTTPResponseHead(version: head.version, status: .continue)
@@ -75,7 +75,7 @@ private final class Connection: ChannelInboundHandler, @unchecked Sendable {
                 }
             case .body(let buffer):
                 guard let job else { throw APIError(400, "Unexpected request body.") }
-                if job.speech { try job.body.append(Data(buffer.readableBytesView)) }
+                if job.endpoint != .transcription { try job.body.append(Data(buffer.readableBytesView)) }
                 else { receive(buffer, job: job) }
             case .end:
                 if let response { finish(channel, response); return }
@@ -94,7 +94,7 @@ private final class Connection: ChannelInboundHandler, @unchecked Sendable {
 
     // Multipart parsing writes to disk. Pause socket reads until the current
     // batch drains, so a stalled disk cannot block the other NIO connections.
-    private func receive(_ buffer: ByteBuffer, job: AudioJob) {
+    private func receive(_ buffer: ByteBuffer, job: InferenceJob) {
         let channel = job.channel
         if writes == 0 { channel.setOption(ChannelOptions.autoRead, value: false).whenFailure { _ in channel.close(promise: nil) } }
         writes += 1
@@ -120,7 +120,7 @@ private final class Connection: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
-    private func start(_ job: AudioJob) throws {
+    private func start(_ job: InferenceJob) throws {
         let channel = job.channel
         // NIO pauses reads between the request end and the response end.
         // Arm one socket read for peer EOF while inference is running. If

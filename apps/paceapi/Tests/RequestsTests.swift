@@ -25,7 +25,7 @@ final class RequestsTests: XCTestCase {
         for width in [1, 2, 7, 64, body.count] {
             let root = try temporaryDirectory()
             defer { try? FileManager.default.removeItem(at: root) }
-            let upload = try RequestBody(speech: false, contentType: "multipart/form-data; boundary=\"AbCd\"",
+            let upload = try RequestBody(jsonBody: false, contentType: "multipart/form-data; boundary=\"AbCd\"",
                                          contentLength: nil, directory: root)
             for start in stride(from: 0, to: body.count, by: width) {
                 try upload.append(body[start..<min(start + width, body.count)])

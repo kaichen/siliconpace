@@ -60,9 +60,9 @@ final class RequestBody {
     private let form: Multipart?
     private var received = 0
 
-    init(speech: Bool, contentType: String, contentLength: Int?, directory: URL) throws {
+    init(jsonBody: Bool, contentType: String, contentLength: Int?, directory: URL) throws {
         let type = contentType.lowercased()
-        if speech {
+        if jsonBody {
             guard type == "application/json" || type.hasPrefix("application/json;") else {
                 throw APIError(415, "Expected application/json.")
             }
@@ -93,12 +93,17 @@ final class RequestBody {
         }
     }
 
-    func finishSpeech() throws -> SpeechRequest {
+    func finishJSON() throws -> [String: Any] {
         guard validJSONFraming(json),
               let object = try? JSONSerialization.jsonObject(with: json, options: .fragmentsAllowed) else {
             throw APIError(400, "Invalid JSON.")
         }
         guard let data = object as? [String: Any] else { throw APIError(400, "Expected a JSON object.") }
+        return data
+    }
+
+    func finishSpeech() throws -> SpeechRequest {
+        let data = try finishJSON()
         let allowed: Set<String> = ["model", "input", "voice", "instructions", "language",
                                     "speed", "seed", "response_format", "stream"]
         guard allowed.isSuperset(of: data.keys) else { throw APIError(400, "Unsupported speech parameter.") }

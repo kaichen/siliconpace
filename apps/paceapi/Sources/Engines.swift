@@ -36,6 +36,7 @@ func schedule(_ seconds: Double, ane: Bool, pace: String = "balanced",
 }
 
 final class Engines {
+    let translation: Translation
     let decoder: URL
     private let tts: JSONWorker
     private let asr: JSONWorker
@@ -46,7 +47,8 @@ final class Engines {
     private let checkSpeech: () -> Process
 
     init(root: URL, asrModel: URL, speechModel: URL, precision: String, pace: String,
-         batchSize: String, aneDir: URL?) {
+         batchSize: String, aneDir: URL?, translateDir: URL? = nil) {
+        translation = Translation(root: root, directory: translateDir ?? root.appendingPathComponent("models/tinytranslate"), pace: pace)
         self.pace = pace
         ane = aneDir != nil
         let speech = root.appendingPathComponent("build/pacespeech")
@@ -113,6 +115,7 @@ final class Engines {
     func close() {
         tts.close()
         asr.close()
+        translation.close()
     }
 
     func speech(_ payload: [String: Any], in directory: URL, cancel: Cancellation) throws -> (wav: URL, seconds: Double) {

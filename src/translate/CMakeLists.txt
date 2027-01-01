@@ -1,0 +1,20 @@
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS projection.metal)
+file(READ projection.metal TRANSLATE_SHADER)
+configure_file(shaders.hpp.in translate_shaders.hpp @ONLY)
+file(GLOB RUST_SOURCE CONFIGURE_DEPENDS tinytranslate/*.rs)
+set(RUST_LIB "${CMAKE_CURRENT_BINARY_DIR}/libtranslate.a")
+set(RUST_ARGS --edition=2021 --cfg "feature=\"std\"" -O "${CMAKE_CURRENT_SOURCE_DIR}/tinytranslate/lib.rs")
+add_custom_command(OUTPUT "${RUST_LIB}"
+    COMMAND rustc ${RUST_ARGS} --crate-type staticlib -o "${RUST_LIB}"
+    DEPENDS ${RUST_SOURCE} bridge.rs VERBATIM)
+add_executable(pacetranslate ../../apps/pacetranslate/main.mm metal.mm "${RUST_LIB}" $<TARGET_OBJECTS:pace_objects>)
+target_include_directories(pacetranslate PRIVATE . ../../include "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_options(pacetranslate PRIVATE -fobjc-arc -Wall -Wextra)
+target_link_libraries(pacetranslate PRIVATE "${RUST_LIB}" ${FOUNDATION} ${APPKIT} ${METAL} z)
+set_target_properties(pacetranslate PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+if(BUILD_TESTING)
+    add_custom_command(OUTPUT translate_unit
+        COMMAND rustc ${RUST_ARGS} --test -o translate_unit DEPENDS ${RUST_SOURCE} bridge.rs VERBATIM)
+    add_custom_target(translate_tests ALL DEPENDS translate_unit)
+    add_test(NAME translate_unit COMMAND "${CMAKE_CURRENT_BINARY_DIR}/translate_unit")
+endif()

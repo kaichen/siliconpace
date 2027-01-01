@@ -1,10 +1,11 @@
 # SiliconPace
 
-SiliconPace 在 Apple Silicon Mac 上本地处理语音。可在原生 Mac 应用里完成转录和合成，也可单独使用命令行或 HTTP 接口。
+SiliconPace 在 Apple Silicon Mac 上本地处理语音和翻译。可在原生 Mac 应用里完成转录和合成，也可单独使用命令行或 HTTP 接口。
 
 - [SiliconPace for Mac](#siliconpace-for-mac) 支持拖放文件和文字、管理模型与本地服务、切换资源档位。
 - [PaceTranscribe](#pacetranscribe) 使用 Cohere Transcribe 2 将录音转为文字。
 - [PaceSpeech](#pacespeech) 使用 Ming-3.0-tts-0.5B Dense 将文字合成为语音。
+- [PaceTranslate](#pacetranslate) 使用 TinyTranslate 在本机翻译文本。
 - [PaceAPI](#paceapi) 在一台 Mac 上提供两款应用共用的网页和 HTTP 接口。
 
 两款应用都支持 `--pace eco|balanced|max`。默认 `balanced` 在前台应用繁忙或检测到内存带宽争用时，让出一部分 GPU 和 CPU 时间。`eco` 平时也留出余量，`max` 优先当前任务。三档都会响应严重热压力。查看 `run.json` 中的 `pace` 了解退让原因和实际采样。详见[架构与预算策略](docs/ARCHITECTURE.md)。
@@ -98,6 +99,27 @@ build/pacespeech synthesize --text '早上好，今天的阳光很好，我们�
 每次使用新输出目录。`speech.wav` 是 44.1 kHz 单声道 PCM 音频，`run.json` 记录原文、音色、权重、各批耗时和实时率（RTF）。
 
 需要连续合成时，使用 [`build/pacespeech worker`](docs/PACESPEECH.md#常驻-worker)。每行输入一个 JSON 请求，进程复用只读权重映射、Metal 管线和工作缓冲区，逐请求隔离种子及输出目录。关闭标准输入即可退出。
+
+## PaceTranslate
+
+使用 [TinyTranslate](https://github.com/dkaraush/tinytranslate/tree/7a5531ca12c0712394664dd7dc9f94d888c9a6c5) 的 TTPACK03 模型。以 en → zh 为例，目录需包含 `core`、`en`、`en_in`、`zh`、`zh_out` 五个包。优先只读共享映射 `.ttpack`，也可在加载时解压 `.ttpack.gz` 到内存。运行时不会下载权重。
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target pacetranslate --parallel
+export TINYTRANSLATE_MODELS_DIR="$PWD/models/tinytranslate"
+build/pacetranslate translate --src en --tgt zh --text 'Hello, world!' --pace balanced
+build/pacetranslate translate --src en --tgt zh --texts '["Cancel","Save changes"]' --backend cpu
+echo '{"id":1,"src":"en","tgt":"zh","text":"<b>Hello</b>","is_html":true,"beam":2}' | build/pacetranslate worker
+```
+
+`--backend auto` 默认让 ARM64 处理短文本。批内有输入达到 512 个 UTF-16 码元时尝试 Metal。可指定 `cpu` 或 `metal` 做对照。Metal 执行编码器的 QKV、FFN 和 SwiGLU，CPU 负责注意力、FP16 cross-KV 和自回归解码。worker 启动时发送一行 ready，随后每个 JSONL 请求返回一行结果，复用最近一个语言对和管线。每次请求单独建立解码上下文。
+
+PaceAPI 只在回环地址开放翻译，沿用 Bearer 鉴权。模型目录按 `--translate-models-dir`、`TINYTRANSLATE_MODELS_DIR`、项目内 `models/tinytranslate` 的顺序选择。CLI 可用 `--models-dir` 覆盖。
+
+- `GET /v1/translate/status` 列出源语言、目标语言、默认配速和后端。ready 表示包文件齐备，实际加载时检查内容。首次翻译前显示硬件能力，之后显示最近一次请求使用的后端。
+- `POST /v1/translate` 接受 JSON，必填 `src`、`tgt` 和 `text` 或 `texts`（1–128 项，整个 JSON 至多 64 KiB）。返回 `translation` 或同序的 `translations`。可选 `is_html`（Telegram HTML）、`beam`（默认 1，可选 2）、`ctrl_mask`（0–1023）、`pace`（eco、balanced、max）。
+- 设置模型环境变量后运行 `ctest --test-dir build -R translate --output-on-failure` 和 `python3 tests/test_paceapi.py PaceAPI.test_translation PaceAPI.test_translation_real`。HTTP 测试需要先构建 `paceapi`。
 
 ## PaceAPI
 

@@ -12,7 +12,7 @@ from catalog import catalog
 
 MAC = Path(__file__).resolve().parents[1]
 ROOT = MAC.parents[1]
-ENGINES = ("pacetranscribe", "pacespeech", "paceapi")
+ENGINES = ("pacetranscribe", "pacespeech", "pacetranslate", "paceapi")
 
 
 def run(*args, **kwargs):
@@ -69,6 +69,7 @@ def package_api(engine, build):
 def include_project(engine, build):
     package_api(engine, build)
     package_audio_licenses(engine, build)
+    copy(ROOT / "src/translate/tinytranslate/LICENSE", engine / "Licenses/TinyTranslate/LICENSE")
     for name in ENGINES:
         copy(build / name, engine / "build" / name)
     crisp_license = ROOT / "third_party/CrispASR/LICENSE"
