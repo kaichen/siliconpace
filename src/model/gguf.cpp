@@ -57,7 +57,7 @@ void skip(Reader& r, uint32_t type) {
     r.take(scalar_size(type));
 }
 }
-Mapping::Mapping(const std::filesystem::path& path) {
+Mapping::Mapping(const std::filesystem::path& path,Mode mode) {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd == -1) throw std::runtime_error("cannot open " + path.string());
     struct stat st {};
@@ -66,7 +66,8 @@ Mapping::Mapping(const std::filesystem::path& path) {
         throw std::runtime_error("expected a non-empty regular file: " + path.string());
     }
     size_ = static_cast<size_t>(st.st_size);
-    void* address = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    // Immutable file-backed weights can share clean pages with Metal without COW.
+    void* address = mmap(nullptr, size_, PROT_READ, mode==Mode::shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
     close(fd);
     if (address == MAP_FAILED) throw std::runtime_error("mmap failed for " + path.string());
     data_ = static_cast<const std::byte*>(address);
@@ -118,7 +119,7 @@ void dequantize_q3_k(std::span<const std::byte,110> block,std::span<float,256> v
         }
     }
 }
-Gguf::Gguf(const std::filesystem::path& path) : map_(std::make_shared<Mapping>(path)) {
+Gguf::Gguf(const std::filesystem::path& path) : map_(std::make_shared<Mapping>(path,Mapping::Mode::shared)) {
     static_assert(std::endian::native == std::endian::little);
     Reader r{{map_->data(), map_->size()}};
     if (r.read<uint32_t>() != 0x46554747 || r.read<uint32_t>() != 3)

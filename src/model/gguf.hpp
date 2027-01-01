@@ -16,7 +16,8 @@ void dequantize_q3_k(std::span<const std::byte,110> block,std::span<float,256> v
 
 class Mapping {
 public:
-    explicit Mapping(const std::filesystem::path& path);
+    enum class Mode {private_copy,shared};
+    explicit Mapping(const std::filesystem::path& path,Mode mode=Mode::private_copy);
     ~Mapping();
     Mapping(const Mapping&) = delete;
     Mapping& operator=(const Mapping&) = delete;

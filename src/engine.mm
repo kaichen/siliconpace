@@ -91,6 +91,7 @@ struct MetalAssets {
 };
 
 struct Session {
+    SessionMeter meter;
     Cohere model;
     Tokenizer tokenizer;
     FileDigest model_hash,engine_hash;
@@ -274,7 +275,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
         std::optional<AneProfile> learned;
         double encoder_copy_ms=0;
         size_t host_queue_budget=0;
-        if (!mixed) pacing.start_meter();
+        if (!mixed) pacing.start_meter(session.meter,resident!=nullptr);
         if (mixed) {
             const bool concurrent=c.ane==AneMode::concurrent || adaptive;
             const auto max_frames=AneEncoder::row_bucket;
@@ -436,7 +437,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                 }
                 if (resident && !ane_fallbacks) session.ane=std::move(ane);
             });
-            if (replay.empty()) pacing.start_meter();
+            if (replay.empty()) pacing.start_meter(session.meter,resident!=nullptr);
             auto encode_pack=[&](const std::vector<EncoderQueue::Job>& selected) {
                 const auto upload=Clock::now();
                 uint32_t total=0;
@@ -1177,6 +1178,7 @@ void transcription_worker(const RunConfig& defaults) {
                 std::cerr<<"PaceTranscribe: Core ML preload failed, will retry on demand: "<<e.what()<<'\n';
             }
         }
+        session.meter.load();
         worker_reply(@{@"status":@"ready",@"load_ms":@(milliseconds(start)),@"ane_loaded":@(session.ane!=nullptr)});
         for (std::string line;std::getline(std::cin,line);) @autoreleasepool {
             id identifier=NSNull.null;

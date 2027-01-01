@@ -24,7 +24,7 @@ file(GLOB SHADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.metal
 set(EMBEDDED "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders.hpp")
 add_custom_command(OUTPUT "${EMBEDDED}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed-shaders.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${EMBEDDED}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${EMBEDDED}" --precompile
     DEPENDS ${SHADERS} src/metal/abi.h cmake/embed-shaders.py
     VERBATIM)
 

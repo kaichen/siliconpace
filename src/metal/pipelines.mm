@@ -145,13 +145,16 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         std::to_string(version.majorVersion)+"."+std::to_string(version.minorVersion)+"."+std::to_string(version.patchVersion);
     std::string build=os.UTF8String;
     for (auto& c:build) if (!std::isalnum(static_cast<unsigned char>(c))) c='_';
-    const auto path=cache/(key+"-"+build+"-precise.metalarc");
-    NSURL* url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+
     NSError* error=nil;
-    MTLCompileOptions* options=[MTLCompileOptions new];
-    options.languageVersion=MTLLanguageVersion3_1;
-    options.mathMode=MTLMathModeSafe;
-    options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+    id<MTLLibrary> library=nil;
+    if constexpr (sizeof(shader_library)>1) {
+        auto data=dispatch_data_create(shader_library,sizeof(shader_library)-1,nullptr,^{});
+        library=[device.gpu newLibraryWithData:data error:&error];
+    }
+    precompiled_=library!=nil;
+    const auto path=cache/(key+"-"+build+(precompiled_ ? "-metal31-safe-precise.metalarc" : "-precise.metalarc"));
+    NSURL* url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
     std::array<bool,size_t(WeightType::q6_k)+1> active_types{};
     if (model) for (const auto& [name,tensor]:model->gguf.tensors())
         if (!name.starts_with("ctc.") && !name.starts_with("ts.") && !name.starts_with("wb.")) active_types[size_t(tensor.type)]=true;
@@ -161,14 +164,20 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         model->encoder.front().ff1.gate.tensor->type==WeightType::q8_0;
     low_decode_=model && throughput && !nano_slots && !diagnostic_logits && model->e==1024 && model->a==128 &&
         model->q_heads==2*model->kv_heads && model->u%128==0;
-    // Exclude unused specializations before source compilation as well as PSO creation.
-    NSMutableDictionary* macros=[NSMutableDictionary dictionary];
-    if (!model || active_types[size_t(WeightType::q5_k)] || active_types[size_t(WeightType::q6_k)]) macros[@"MIXED_K"]=@1;
-    if (!model || (low_decode_ && active_types[size_t(WeightType::q3_k)])) macros[@"LOW_Q3_K"]=@1;
-    if (!model || (low_decode_ && active_types[size_t(WeightType::q4_k)])) macros[@"LOW_Q4_K"]=@1;
-    options.preprocessorMacros=macros;
-    id<MTLLibrary> library=[device.gpu newLibraryWithSource:@(shader_source) options:options error:&error];
-    if (!library) throw std::runtime_error("Metal source compile failed: "+explanation(error));
+    if (!library) {
+        MTLCompileOptions* options=[MTLCompileOptions new];
+        options.languageVersion=MTLLanguageVersion3_1;
+        options.mathMode=MTLMathModeSafe;
+        options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        // Exclude unused specializations before source compilation as well as PSO creation.
+        NSMutableDictionary* macros=[NSMutableDictionary dictionary];
+        if (!model || active_types[size_t(WeightType::q5_k)] || active_types[size_t(WeightType::q6_k)]) macros[@"MIXED_K"]=@1;
+        if (!model || (low_decode_ && active_types[size_t(WeightType::q3_k)])) macros[@"LOW_Q3_K"]=@1;
+        if (!model || (low_decode_ && active_types[size_t(WeightType::q4_k)])) macros[@"LOW_Q4_K"]=@1;
+        options.preprocessorMacros=macros;
+        library=[device.gpu newLibraryWithSource:@(shader_source) options:options error:&error];
+        if (!library) throw std::runtime_error("Metal source compile failed: "+explanation(error));
+    }
     MTLBinaryArchiveDescriptor* archive_desc=[MTLBinaryArchiveDescriptor new];
     if (std::filesystem::is_regular_file(path,ec)) archive_desc.url=url;
     id<MTLBinaryArchive> archive=[device.gpu newBinaryArchiveWithDescriptor:archive_desc error:&error];

@@ -17,6 +17,7 @@ public:
     bool nano_throughput() const {return nano_throughput_;}
     bool nano_mma() const {return nano_mma_;}
     bool low_decode() const {return low_decode_;}
+    bool precompiled() const {return precompiled_;}
     unsigned hits() const { return hits_; }
     bool full_model() const {return full_model_;}
     bool full_production() const {return full_production_;}
@@ -34,6 +35,7 @@ public:
     bool adaptive() const {return pacing_ && pacing_->adaptive();}
 private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
+    bool precompiled_=false;
     unsigned hits_=0;
     bool low_decode_=false,nano_throughput_=false,nano_mma_=false;
     bool full_model_=false;

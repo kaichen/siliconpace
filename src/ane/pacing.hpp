@@ -1,5 +1,6 @@
 #pragma once
 #include "pace/metrics.hpp"
+#include <future>
 #include <memory>
 #include "ane/profile.hpp"
 #include "model/cohere.hpp"
@@ -25,6 +26,23 @@ struct MatrixTraffic {
         // quarter of the idle-to-work ratio using actual weight savings.
         const double saving=fp16 ? std::max(0.,1.-double(bytes)/fp16) : 0.;
         return base/(1.-(1.-base)*saving/4);
+    }
+};
+
+// Only the submitter accesses the result. Destruction of an unconsumed
+// async future joins the creator and releases its unique_ptr, even on errors.
+class SessionMeter {
+    using Meter=std::unique_ptr<sp_pace_meter,decltype(&sp_pace_destroy)>;
+    std::future<Meter> pending_=std::async(std::launch::async,[]{
+        return Meter(sp_pace_create(),sp_pace_destroy);
+    });
+    Meter meter_{nullptr,sp_pace_destroy};
+public:
+    void load() {meter_=pending_.get();}
+    sp_pace_meter* poll() {
+        if (pending_.valid() && pending_.wait_for(std::chrono::seconds(0))==std::future_status::ready)
+            load();
+        return meter_.get();
     }
 };
 
@@ -157,7 +175,12 @@ public:
     }
     // The submitter owns the meter. Charge the cost of a sample against the
     // normal gap before the next command, never against its GPU duration.
-    void start_meter() {meter_.reset(sp_pace_create());}
+    void start_meter(SessionMeter& session,bool resident) {
+        if (resident) {
+            meter_=session.poll();
+            sp_pace_reset(meter_);
+        } else pending_=&session;
+    }
     void observe_sample(const sp_pace_sample& sample) {
         stats.observe(sample);
         pressure_.store(sample.pressure);
@@ -201,6 +224,7 @@ public:
         return std::max(floor,std::min(target+refund,ceiling)-loss);
     }
     void before_submit(Stage stage) {
+        if (pending_ && (meter_=pending_->poll())) pending_=nullptr;
         stage_.store(stage);
         const auto now=Clock::now();
         const double left=budget_-Millis(now-finished_).count()-overrun_;
@@ -223,7 +247,7 @@ public:
         if (meter_) {
             active_ms_+=gpu_ms;
             sp_pace_sample sample;
-            if (sp_pace_read(meter_.get(),active_ms_/1000.,&sample)) {
+            if (sp_pace_read(meter_,active_ms_/1000.,&sample)) {
                 observe_sample(sample);
                 active_ms_=0;
             }
@@ -314,7 +338,8 @@ private:
     double fastest_=0;
     size_t stable_intervals_=0;
     std::atomic<uint32_t> pressure_{0};
-    std::unique_ptr<sp_pace_meter,decltype(&sp_pace_destroy)> meter_{nullptr,&sp_pace_destroy};
+    SessionMeter* pending_=nullptr;
+    sp_pace_meter* meter_=nullptr;
     double watts_=0,busy_=0,active_ms_=0;
     Time last_{},older_{},submitted_{},finished_{};
     double mean_=0,smoothed_=0,budget_=0,overrun_=0,carried_=0;

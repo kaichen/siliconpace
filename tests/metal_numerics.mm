@@ -1,4 +1,5 @@
 #include "metal/pipelines.hpp"
+#include "shaders.hpp"
 #include "bench/counters.hpp"
 #include "test.hpp"
 #include <algorithm>
@@ -1051,6 +1052,8 @@ int main(int argc,char** argv) {
         }
         Device d;
         Pipelines pipes(d,argv[1]);
+        CHECK(pipes.precompiled()==(sizeof(shader_library)>1));
+        CHECK(Pipelines(d,argv[1]).hits()>0);
         gemms(d,pipes);
 #if FLASH_HAS_GGML_ORACLE
         quant_numerics(d,pipes);

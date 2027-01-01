@@ -150,7 +150,30 @@ static void resident_max_feedback() {
     }
 }
 
+static void meter_lifecycle() {
+    { flash::SessionMeter abandoned; } // Early exit before the first dispatch.
+    flash::SessionMeter session;
+    AnePacing cli;
+    cli.start_meter(session,false);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while (!session.poll() && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto* meter=session.poll();
+    CHECK(meter);
+    cli.before_submit(Stage::encode);
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    cli.completed(Stage::encode,1);
+    CHECK(cli.stats.samples==1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    AnePacing worker;
+    worker.start_meter(session,true);
+    CHECK(session.poll()==meter);
+    sp_pace_sample sample{};
+    CHECK(!sp_pace_read(meter,0,&sample));
+}
+
 int main() {
+    meter_lifecycle();
     attribution();
     existing_load();
     slicing();

@@ -30,6 +30,11 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
         subprocess.run(args, check=True)
         manifest = json.loads((dest / "run.json").read_text())
         assert manifest["engine"] == "PaceTranscribe"
+        views = manifest["memory_bytes"]["mapped_weight_views"]
+        residency = manifest["counters"]["residency_samples"]
+        assert residency[0]["stage"] == "model_open" and residency[-1]["stage"] == "shutdown"
+        assert all(0 <= row["resident_weight_bytes"] <= views for row in residency)
+        assert residency[-1]["resident_weight_bytes"] > 0
         kernels = manifest["counters"]["kernels"]
         token_bytes = (dest / "token_ids.u32le").read_bytes()
         assert len(token_bytes) == 4 * manifest["emitted_tokens"]
