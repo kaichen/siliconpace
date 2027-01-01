@@ -101,6 +101,9 @@ inline void q4_pair(Input input,device const uchar* gate,device const uchar* up,
     // four bytes once and accumulates both halves independently.
     const bool upper=lane&4;
     const auto w=upper ? up : gate;
+    // Limit live weights for four rows and the runtime-width down projection.
+    // Each accumulator still visits blocks in the original order.
+    #pragma clang loop unroll_count(Width && Rows<4 ? 4 : 2)
     for (uint i=(lane&~4u)*4;i<(Width ? Width : p.in_width);i+=128) {
         const auto block=w+(i>>5)*18;
         const auto scale=float(*reinterpret_cast<device const half*>(block));
@@ -407,9 +410,14 @@ kernel void low_dense_##NAME(device const float* x [[buffer(0)]],device const uc
 } \
 kernel void low_head_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
     device const uchar* w [[buffer(2)]],device HeadItem* partial [[buffer(3)]],LOW_ARGS(4,5,6),threadgroup float* h [[threadgroup(0)]]) { \
-    LOW_NORM \
+    if (wave_done(states,selection,p.rows)) return; \
     threadgroup HeadItem scratch[32]; \
-    LOW_ROWS(head_max_mv,F,h,1024,w,partial,p,group,sg,lane,scratch) \
+    if constexpr (F==8) { \
+        LOW_ROWS(head_max_mv,F,x,1024,w,partial,p,group,sg,lane,scratch) \
+    } else { \
+        cache_norm(x,gamma,h,p,sg,lane); \
+        LOW_ROWS(head_max_mv,F,h,1024,w,partial,p,group,sg,lane,scratch) \
+    } \
 }
 LOW_FORMAT(q8_0,8)
 LOW_FORMAT(q4_0,2)

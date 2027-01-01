@@ -154,7 +154,7 @@ void quant_routes(const Device& device,const std::filesystem::path& cache,const 
     const auto expected=control.run(arena,cross,prefix,1,8);
     CHECK(expected.ids.size()==8);
     const auto type=model.decoder.front().q.tensor->type;
-    for (uint32_t n:{1,4,5,9,16}) {
+    for (uint32_t n:{1,2,3,4,5,9,16}) {
         arena.rewind(keep);
         Counters counts(true);
         const auto results=generation.run_batch(arena,std::vector<CrossCache>(n,cross),prefix,4,8);
@@ -387,7 +387,7 @@ int main(int argc,char** argv) {
                 }
                 CHECK(std::sqrt(error/reference_sq)<0.02);
             }
-            for (uint32_t n:{4,5,8,9,16,17,32}) {
+            for (uint32_t n:{1,2,3,4,5,8,9,16,17,32}) {
                 arena.rewind(keep);
                 const std::vector<CrossCache> slots(n,cross);
                 Counters counts(true);

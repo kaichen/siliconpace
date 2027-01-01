@@ -360,10 +360,12 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             } else feed_forward(cmd,w_,l.ff,x,h,gate,up,rows,m_.e,m_.dec_eps,1,true,{},{},{},fast_decode);
         }
         p.out_width=m_.vocab;p.in_width=m_.e;p.extent=limit;p.rows=slots;p.flags=0;
+        // Reuse one normalized vector across all Q8 vocabulary tiles.
+        const bool normalized_head=type==WeightType::q8_0;
         if (prefill) {
             cmd.threads("gather_prompt_tail",{x,h},size_t(slots)*m_.e,&p);
             rms(cmd,h,w_.bind(m_.dec_norm),h,slots,m_.e,m_.dec_eps);
-        } else if (!low_head) {
+        } else if (!low_head || normalized_head) {
             rms(cmd,x,w_.bind(m_.dec_norm),h,slots,m_.e,m_.dec_eps);
         }
         const bool mma=slots>=16 && m_.e%32==0;
@@ -373,8 +375,8 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             p.keys=(m_.vocab+columns-1)/columns;
             if (low_head) {
                 p.epsilon=m_.dec_eps;
-                cmd.groups(projection_name("low_head_",type),{x,w_.bind(m_.dec_norm),w_.bind(m_.emb),head_output,states,selection},
-                           MTLSizeMake(p.keys,1,1),256,&p,sizeof(p),slots*m_.e*sizeof(float));
+                cmd.groups(projection_name("low_head_",type),{normalized_head ? h : x,w_.bind(m_.dec_norm),w_.bind(m_.emb),head_output,states,selection},
+                           MTLSizeMake(p.keys,1,1),256,&p,sizeof(p),normalized_head ? 0 : slots*m_.e*sizeof(float));
             } else {
                 const auto name=projection_name(mma ? "head_tile_mma_" : mma8 ? "head_tile_mma8_" : "head_tile_max_",type);
                 cmd.groups(name,{h,w_.bind(m_.emb),head_output},MTLSizeMake(p.keys,(slots+rows-1)/rows,1),

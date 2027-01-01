@@ -151,6 +151,10 @@ void low_projections(const Device& d,const Pipelines& pipes,WeightType type) {
         std::memcpy(data+i+(type==WeightType::q3_k ? 108 : 0),&scale,2);
         if (type==WeightType::q4_k) std::memcpy(data+i+2,&scale,2);
     }
+    // Distinct gate/up columns expose swapped halves in the paired Q4 path.
+    auto up=d.shared(w.bytes);
+    for (uint32_t c=0;c<cols;++c)
+        std::memcpy(static_cast<uint8_t*>(up.contents())+c*stride,data+(cols-1-c)*stride,stride);
     std::vector<float> input(width*4),g(width);
     for (size_t i=0;i<input.size();++i) input[i]=float(int(i%41)-20)/31;
     for (size_t i=0;i<g.size();++i) g[i]=float(i%29+1)/28;
@@ -192,11 +196,11 @@ void low_projections(const Device& d,const Pipelines& pipes,WeightType type) {
             else dispatch("decode_small_m_",{h,w,x,x,y[3]});
             p.flags=3;
             if (fused) {
-                dispatch("low_gate_",{x,gamma,w,w,x,gamma,y[4],states,selection});
+                dispatch("low_gate_",{x,gamma,w,up,x,gamma,y[4],states,selection});
                 dispatch("low_dense_",{x,w,gamma,x,y[5],states,selection});
-                dispatch("low_head_",{x,gamma,w,y[6],states,selection},256);
+                dispatch("low_head_",{type==WeightType::q8_0 ? h : x,gamma,w,y[6],states,selection},256);
             } else {
-                dispatch("decode_gate_up_",{h,w,w,x,gamma,y[4]});
+                dispatch("decode_gate_up_",{h,w,up,x,gamma,y[4]});
                 dispatch("decode_small_m_",{x,w,gamma,x,y[5]});
                 dispatch("head_tile_max_",{h,w,y[6]},256);
             }
