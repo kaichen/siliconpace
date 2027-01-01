@@ -37,6 +37,46 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
         assert "decode_qkv_q8_0" in kernels
         assert all(re.fullmatch(r"[a-z0-9_]+", name) for name in kernels)
         assert manifest["digest_cache_hits"] == dict.fromkeys(("model", "engine"), dest.name == "off")
+    # One physical slot, independent of the requested throughput window.
+    for requested in (1, 32):
+        dest = Path(path) / f"throughput-{requested}"
+        subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(clip),
+                        "-l", "zh", "--output-dir", str(dest), "--segments", "--profile", "throughput",
+                        "--dec-batch", str(requested), "--enc-batch", "16"], check=True)
+        run = json.loads((dest / "run.json").read_text())
+        assert run["requested_dec_batch"] == requested
+        assert run["effective_dec_batch"] == run["effective_enc_batch"] == run["chunks"] == 1
+        assert run["pcm_sha256"] == hashlib.sha256(data).hexdigest() and run["pcm_samples"] == len(data)//2
+        assert run["memory_bytes"]["arena_reserved"] == 48_000_000
+        assert run["memory_bytes"]["encoder_scratch_reserved"] == 38_000_000
+        assert (dest / "segments.jsonl").read_bytes() == (dirs[0] / "segments.jsonl").read_bytes()
+    full = root / "models/cohere-transcribe-2-q8_0.gguf"
+    if full.exists():
+        dest = Path(path) / "adaptive"
+        subprocess.run([str(binary), "transcribe", "--model", str(full), "--input", str(clip),
+                        "-l", "zh", "--output-dir", str(dest), "--profile", "throughput", "--ane-adaptive",
+                        "--ane-model-dir", str(Path(path) / "absent"), "--bench"], check=True)
+        run = json.loads((dest / "run.json").read_text())
+        assert run["requested_dec_batch"] == 64 and run["effective_dec_batch"] == 1
+        assert run["backend"] == "Metal" and "coreml_encoder" not in run
+        assert run["precision"].endswith("cross-f16-self-f16")
+        assert run["memory_bytes"]["arena_reserved"] < 64_000_000
+        assert "decode_cross_fused_f16" in run["counters"]["kernels"]
+    # Force a prefetched prefix followed by streaming reads on compressed input.
+    long_flac = Path(path) / "long.flac"
+    subprocess.run(["/usr/bin/afconvert", "-f", "flac", "-d", "flac", str(audio), str(long_flac)], check=True)
+    with wave.open(str(audio), "rb") as wav:
+        original_pcm = wav.readframes(wav.getnframes())
+    for requested in (2, 16):
+        dest = Path(path) / f"stream-{requested}"
+        subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(long_flac),
+                        "-l", "zh", "--output-dir", str(dest), "--profile", "throughput", "--segments",
+                        "--chunker", "s2", "--dec-batch", str(requested), "--max-new-tokens", "4"], check=True)
+        run = json.loads((dest / "run.json").read_text())
+        assert run["pcm_sha256"] == hashlib.sha256(original_pcm).hexdigest()
+        assert run["pcm_samples"] == len(original_pcm)//2
+        assert 2 < run["chunks"] < 16 and run["effective_dec_batch"] == min(run["chunks"], requested)
+    assert (dest / "segments.jsonl").read_bytes() == (Path(path) / "stream-2" / "segments.jsonl").read_bytes()
     original_batch = manifest["requested_enc_batch"]
     transcript = (dirs[0] / "transcript.txt").read_bytes()
     assert transcript == (dirs[1] / "transcript.txt").read_bytes()

@@ -122,6 +122,76 @@ void fast_decode_logits_parity(const Device& device,const std::filesystem::path&
     CHECK(actual.ids==expected.ids && actual.decisions==expected.decisions);
     CHECK(counts.json().find("low_qkv_q8_0")!=std::string::npos);
 }
+void quant_routes(const Device& device,const std::filesystem::path& cache,const std::filesystem::path& audio,
+                  std::string_view file) {
+    const auto path=root/"models"/file;
+    if (!std::filesystem::exists(path)) return;
+    Cohere model(path);
+    const bool mixed=model.emb.tensor->type==WeightType::q6_k;
+    const Weights weights(device,model.gguf);
+    const auto prefix=Tokenizer(model.gguf,model.vocab).prompt("zh","verbatim");
+    const Pipelines pipes(device,cache,&model,0,false,true);
+    const Decoder generation(device,pipes,model,weights);
+    const Decoder control(device,pipes,model,weights,false,KvMode::f32,true);
+    PcmReader pcm(audio);
+    std::vector<int16_t> samples(64000);
+    CHECK(pcm.read(samples)==samples.size());
+    const auto frames=uint32_t(samples.size()/model.hop),rows=Encoder::time_rows(frames);
+    Arena arena(device,96'000'000);
+    const auto cross=generation.allocate_cross(arena,rows);
+    const auto keep=arena.mark();
+    auto x=arena.floats(size_t(rows)*model.d);
+    const auto mark=arena.mark();
+    auto mel=arena.floats(size_t(frames)*model.mels);
+    Mel(model).compute(samples,{static_cast<float*>(mel.contents()),size_t(frames)*model.mels});
+    {
+        Counters counts(true);
+        Encoder(device,pipes,model,weights,true).run(arena,mel,x,frames,mark);
+        if (model.head==96) CHECK(counts.json().find("enc_attn_mma_packed_96")!=std::string::npos);
+    }
+    generation.prepare(arena,x,cross);
+    arena.rewind(keep);
+    const auto expected=control.run(arena,cross,prefix,1,8);
+    CHECK(expected.ids.size()==8);
+    const auto type=model.decoder.front().q.tensor->type;
+    for (uint32_t n:{1,4,5,9,16}) {
+        arena.rewind(keep);
+        Counters counts(true);
+        const auto results=generation.run_batch(arena,std::vector<CrossCache>(n,cross),prefix,4,8);
+        CHECK(results.size()==n);
+        for (const auto& item:results) CHECK(item.ids==expected.ids && item.decisions==expected.decisions);
+        const auto json=counts.json();
+        auto used=[&](std::string_view name){return json.find(name)!=std::string::npos;};
+        CHECK(used(projection_name("low_qkv_",type))==(n<=4));
+        CHECK(used(projection_name("low_gate_",type))==(n<=4));
+        CHECK(used(projection_name("low_cross_",type))==(n<=4));
+        CHECK(used(projection_name("low_dense_",model.decoder.front().out.tensor->type))==(n<=4));
+        CHECK(used("low_head_")==(!mixed && n<=4));
+        if (mixed && n==1) CHECK(used("decode_gemv_q5_k") && used("head_tile_max_q6_k"));
+        if (n>4) {
+            CHECK(used(projection_name(n<=8 ? "dec_mma8_" : "dec_mma_",type))==(model.d==1280));
+            CHECK(used(projection_name("dec_gate2_",type))==(model.d==1280));
+            if (model.d==768) CHECK(used("decode_cross_128"));
+            CHECK(used("decode_self_pair"));
+        }
+    }
+    if (mixed) {
+        // Reuse valid mapped weights with deliberately heterogeneous projection groups.
+        auto& layer=model.decoder.front();
+        layer.k.tensor=layer.out.tensor;
+        auto up=*layer.ff.down.tensor;
+        std::swap(up.shape[0],up.shape[1]);
+        layer.ff.up.tensor=&up;
+        arena.rewind(keep);
+        const auto ref=control.run(arena,cross,prefix,1,4);
+        arena.rewind(keep);
+        Counters counts(true);
+        const auto result=generation.run(arena,cross,prefix,1,4);
+        CHECK(result.ids==ref.ids && result.decisions==ref.decisions);
+        CHECK(counts.json().find("gate_up_swiglu")!=std::string::npos);
+        CHECK(counts.json().find("low_gate_q4_k")!=std::string::npos);
+    }
+}
 void cross_feed_pages(const Device& device,const Pipelines& pipes,const std::filesystem::path& audio) {
     const auto path=root/"models/cohere-transcribe-2-nano-q4_k.gguf";
     if (!std::filesystem::exists(path)) return;
@@ -299,7 +369,7 @@ int main(int argc,char** argv) {
         CHECK(packed[0].ids==reference && packed[1].ids==reference);
         {
             const Pipelines production(device,cache,&model,0,false,true);
-            CHECK(production.nano_q8() && !pipes.nano_q8() && reference.size()>=8);
+            CHECK(production.nano_throughput() && !pipes.nano_throughput() && reference.size()>=8);
             const Decoder generation(device,production,model,w);
             {
                 arena.rewind(keep);
@@ -337,9 +407,9 @@ int main(int argc,char** argv) {
                 CHECK(json.find("decode_self_pair")!=std::string::npos);
             }
             const Pipelines diagnostic(device,cache,&model,0,true,true);
-            CHECK(!diagnostic.nano_q8() && !diagnostic.low_decode());
+            CHECK(!diagnostic.nano_throughput() && !diagnostic.low_decode());
             const Pipelines compact(device,cache,&model,0,false,false);
-            CHECK(!compact.nano_q8() && !compact.low_decode());
+            CHECK(!compact.nano_throughput() && !compact.low_decode());
         }
         // Silence and speech reach EOS at different positions.
         arena.rewind(keep);
@@ -379,6 +449,10 @@ int main(int argc,char** argv) {
             CHECK(completed==std::size(input));
         }
         std::cout<<reference.size()<<" exact greedy IDs and heterogeneous rolling slots at K=1,4,8,16\n";
+        for (auto name:{"cohere-transcribe-2-nano-q3_k_s.gguf","cohere-transcribe-2-nano-q4_k.gguf",
+                       "cohere-transcribe-2-q4_k.gguf","cohere-transcribe-2-q4_0.gguf","cohere-transcribe-2-q3_k_s.gguf",
+                       "cohere-transcribe-2.0-nano-Q4_K_M.gguf","cohere-transcribe-2.0-Q4_K_M.gguf"})
+            quant_routes(device,cache,audio,name);
         cross_feed_pages(device,pipes,audio);
         fast_decode_logits_parity(device,cache,audio);
         fast_decode_logits_parity(device,cache,audio,true);

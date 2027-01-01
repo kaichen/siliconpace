@@ -74,7 +74,9 @@ double Encoder::run_batch(Arena& arena,std::span<const Input> inputs,Buffer x,si
     arena.rewind(mel_mark);
     std::vector<TileRef> row_refs,attn_refs,conv_refs;
     const bool packed_route=full_packed_attention(pipes_.full_production());
-    const bool packed_attention=throughput_ && ((m_.head==160 && packed_route) || pipes_.nano_q8());
+    // Larger K-quant Nano packs showed token drift with half-packed attention.
+    const bool nano_packed=pipes_.nano_throughput() && (pipes_.nano_mma() || inputs.size()<=4);
+    const bool packed_attention=throughput_ && ((m_.head==160 && packed_route) || nano_packed);
     const bool mma_attention=packed_attention || (m_.head==160 && !packed_route && full_mma_attention(false));
     const uint32_t attention_tile=mma_attention ? 16 : 8;
     for (uint32_t seq=0;seq<ranges.size();++seq) for(uint32_t row=0;row<ranges[seq].length;++row) {

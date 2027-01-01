@@ -5,6 +5,8 @@
 // scale load avoids a branch and a shuffle on every four coefficients.
 template<uint Format,bool Direct=false>
 inline float4 weight4(device const uchar* row, uint k, uint lane) {
+    if constexpr (Format>=13)
+        return float4(weight_at(row,k,Format),weight_at(row,k+1,Format),weight_at(row,k+2,Format),weight_at(row,k+3,Format));
     if (Format==0) return float4(*reinterpret_cast<device const packed_float4*>(row+4*k));
     if (Format==1) return float4(*reinterpret_cast<device const packed_half4*>(row+2*k));
     if (Format==8 || Format==2) {
@@ -84,6 +86,10 @@ DECODE_DENSE(decode_down8_q8_0,8,8)
 DECODE_DENSE(decode_down2_q8_0,8,2)
 DECODE_FORMAT(q3_k,11)
 DECODE_FORMAT(q4_k,12)
+#ifdef MIXED_K
+DECODE_FORMAT(q5_k,13)
+DECODE_FORMAT(q6_k,14)
+#endif
 
 inline float4 load_x(device const float* x) { return *reinterpret_cast<device const packed_float4*>(x); }
 inline float4 load_x(threadgroup float* x) { return *reinterpret_cast<threadgroup float4*>(x); }
@@ -207,6 +213,10 @@ PAIRED(q4_0,2)
 PAIRED(q8_0,8)
 PAIRED(q3_k,11)
 PAIRED(q4_k,12)
+#ifdef MIXED_K
+PAIRED(q5_k,13)
+PAIRED(q6_k,14)
+#endif
 
 template<uint Format,uint Rows=4,uint Width=0,typename Input>
 inline void head_max_mv(Input input,device const uchar* weights,device HeadItem* partial,
@@ -263,6 +273,10 @@ HEAD_MV(q4_0,2)
 HEAD_MV(q8_0,8)
 HEAD_MV(q3_k,11)
 HEAD_MV(q4_k,12)
+#ifdef MIXED_K
+HEAD_MV(q5_k,13)
+HEAD_MV(q6_k,14)
+#endif
 
 kernel void dec_mv_q4_k(device const float* input [[buffer(0)]],device const uchar* weights [[buffer(1)]],
     device const float* bias [[buffer(2)]],device const float* residual [[buffer(3)]],
@@ -399,6 +413,12 @@ kernel void low_head_##NAME(device const float* x [[buffer(0)]],device const flo
 }
 LOW_FORMAT(q8_0,8)
 LOW_FORMAT(q4_0,2)
+#ifdef LOW_Q3_K
+LOW_FORMAT(q3_k,11)
+#endif
+#ifdef LOW_Q4_K
+LOW_FORMAT(q4_k,12)
+#endif
 #undef LOW_FORMAT
 #undef LOW_ARGS
 #undef LOW_NORM

@@ -14,6 +14,8 @@ public:
             ChunkerMode mode = ChunkerMode::legacy);
     struct Chunk { ChunkSpan span; std::span<const int16_t> samples; };
     std::optional<Chunk> next();
+    // A short read fills the ring only up to EOF, including the last returned chunk.
+    bool exhausted() const {return buffered_ && consumed_==buffered_;}
 private:
     PcmReader& pcm_;
     size_t limit_, context_, buffered_=0, consumed_=0;

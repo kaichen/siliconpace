@@ -36,12 +36,26 @@ inline float weight_at(device const uchar* row, uint index, uint type) {
         const uint j=index&255;
         return q3k_scale(row,j>>4)*float(q3k_code(row,j));
     }
-    row += (index >> 8) * 144;
+#ifdef MIXED_K
+    if (type==14) {
+        row+=(index>>8)*210;
+        const uint j=index&255, part=(j>>5)&3, lane=j&31;
+        const uint lo=(row[(j>>7)*64+(part&1)*32+lane]>>(4*(part>>1)))&15;
+        const uint hi=(row[128+(j>>7)*32+lane]>>(2*part))&3;
+        const int scale=reinterpret_cast<device const char*>(row+192)[j>>4];
+        return float(*reinterpret_cast<device const half*>(row+208))*float(scale)*float(int(lo+16*hi)-32);
+    }
+    const bool five=type==13;
+#else
+    constexpr bool five=false;
+#endif
+    row += (index >> 8) * (five ? 176 : 144);
     const uint j = index & 255, g = j >> 5;
     device const uchar* s = row + 4;
     const uint sc = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
     const uint mn = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
-    const uint q = (row[16 + ((g >> 1) << 5) + (j & 31)] >> ((g & 1) * 4)) & 15;
+    uint q = (row[(five ? 48 : 16) + ((g >> 1) << 5) + (j & 31)] >> ((g & 1) * 4)) & 15;
+    if (five) q|=((row[16+(j&31)]>>g)&1)<<4;
     device const half* factors = reinterpret_cast<device const half*>(row);
     return (float(factors[0]) * float(sc)) * float(q) - float(factors[1]) * float(mn);
 }

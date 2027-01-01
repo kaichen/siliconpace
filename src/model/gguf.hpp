@@ -9,7 +9,7 @@
 #include <vector>
 
 namespace flash {
-enum class WeightType : uint32_t { f32 = 0, f16 = 1, q4_0 = 2, q8_0 = 8, q3_k = 11, q4_k = 12 };
+enum class WeightType : uint32_t { f32 = 0, f16 = 1, q4_0 = 2, q8_0 = 8, q3_k = 11, q4_k = 12, q5_k = 13, q6_k = 14 };
 const char* type_name(WeightType type);
 size_t row_bytes(WeightType type, uint64_t columns);
 void dequantize_q3_k(std::span<const std::byte,110> block,std::span<float,256> values);

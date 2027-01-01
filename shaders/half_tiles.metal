@@ -25,6 +25,7 @@ inline float4 q4k_factors(device const uchar* row,uint lane) {
 
 template<uint Format>
 inline half4 half_weight4(device const uchar* row,uint k,uint j,uint lane,float4 factors) {
+    if constexpr (Format>=13) return half4(weight4<Format>(row,k+j,lane));
     if (Format==0) return half4(float4(*reinterpret_cast<device const packed_float4*>(row+4*(k+j))));
     if (Format==1) return half4(*reinterpret_cast<device const packed_half4*>(row+2*(k+j)));
     if (Format==8 || Format==2) {
@@ -103,7 +104,9 @@ inline void stage_half_input(device const Input* x,threadgroup half* tile,
 
 template<uint Format>
 inline void load_half16(device const uchar* row,uint k,uint first,thread half4 (&values)[4]) {
-    if constexpr (Format==0 || Format==1) {
+    if constexpr (Format>=13) {
+        for (uint i=0;i<4;++i) values[i]=half4(weight4<Format>(row,k+first+4*i,0));
+    } else if constexpr (Format==0 || Format==1) {
         #pragma unroll
         for (uint i=0;i<4;++i) {
             if constexpr (Format==0) values[i]=half4(*reinterpret_cast<device const packed_float4*>(row+4*(k+first+4*i)));
@@ -457,6 +460,10 @@ HALF_FORMAT(q4_0,2)
 HALF_FORMAT(q8_0,8)
 HALF_FORMAT(q3_k,11)
 HALF_FORMAT(q4_k,12)
+#ifdef MIXED_K
+HALF_FORMAT(q5_k,13)
+HALF_FORMAT(q6_k,14)
+#endif
 
 kernel void enc_gate_packed_q8_0(device const half* x [[buffer(0)]],device const uchar* wg [[buffer(1)]],
     device const uchar* wu [[buffer(2)]],device const float* gb [[buffer(3)]],device const float* ub [[buffer(4)]],

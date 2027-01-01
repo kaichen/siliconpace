@@ -233,7 +233,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         }
     } pages_guard{arena,pages};
     const bool full=!bounded && m_.d==1280 && m_.a==128 && m_.q_heads==2*m_.kv_heads;
-    const bool production=batch>1 && pipes_.full_production();
+    const bool production=(batch>1 || mode_==KvMode::f16) && pipes_.full_production();
     const bool paired_self=full && full_paired_self(production) && !disable_fast_decode_;
     const auto cross_splits=full && !disable_fast_decode_ ? full_cross_splits(production) : 1;
     const bool cross_exact=cross_splits==2 && full_cross_exact();
@@ -254,8 +254,9 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         const auto& [x,h,q,k,v,gate,up,head_output,cross_partial]=scratch;
         const uint32_t tokens=prefill ? pre : 1,rows=slots*tokens;
         const bool generation=!disable_fast_decode_ && !materialize && !prefill;
-        const bool nano=generation && pipes_.nano_q8() && rows>=5 && rows<=32;
-        const bool fast_decode=nano || (!disable_fast_decode_ &&
+        const bool wide=generation && rows>=5 && rows<=32 && (pipes_.nano_throughput() ||
+            (full && pipes_.full_decode()==FullDecodeRoute::split && !pipes_.full_production()));
+        const bool fast_decode=(wide && pipes_.nano_mma()) || (!disable_fast_decode_ &&
             (bounded || (full && pipes_.full_decode()!=FullDecodeRoute::control && !prefill)));
         Dispatch p{};
         p.rows=rows;p.type=uint32_t(m_.emb.tensor->type);p.in_width=m_.e;
@@ -265,23 +266,30 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         const bool low=generation && pipes_.low_decode() && rows<=4;
         const bool fused=fused_cross || (low && full && cross_splits==2 && !cross_exact &&
             m_.emb.tensor->type==WeightType::q4_0);
-        const bool pair=paired_self || nano || (low && (!full || batch==1));
+        const bool pair=paired_self || wide || (low && (!full || batch==1));
         const auto type=m_.emb.tensor->type;
+        auto use_low=[&](Matrix m) {
+            const auto format=m.tensor->type;
+            return low && (format==WeightType::q8_0 || format==WeightType::q4_0 ||
+                           format==WeightType::q3_k || format==WeightType::q4_k);
+        };
+        const bool low_head=use_low(m_.emb);
         Dispatch small{};
         small.rows=rows;small.epsilon=m_.dec_eps;small.scale=1;
         auto launch=[&](std::string_view name,Matrix matrix,uint32_t columns,std::initializer_list<Buffer> args,uint32_t flags=0) {
+            const auto format=matrix.tensor->type;
             small.in_width=uint32_t(matrix.tensor->shape[0]);
-            small.weight_stride=row_bytes(type,small.in_width);
+            small.weight_stride=row_bytes(format,small.in_width);
             small.out_width=columns;small.flags=flags;
-            const bool paired=type==WeightType::q4_0 && name!="low_gate_";
+            const bool paired=format==WeightType::q4_0 && name!="low_gate_";
             const bool dense=name=="low_dense_";
             const uint32_t tile=dense ? (paired ? 8 : 4) : 16;
             const uint32_t threads=tile*(paired ? 16 : 32);
-            cmd.groups(projection_name(name,type),args,MTLSizeMake((columns+tile-1)/tile,1,1),threads,&small,sizeof(small),
+            cmd.groups(projection_name(name,format),args,MTLSizeMake((columns+tile-1)/tile,1,1),threads,&small,sizeof(small),
                        dense ? 0 : rows*m_.e*sizeof(float));
         };
         auto project=[&](Buffer src,Matrix matrix,Buffer dst,Buffer residual) {
-            if (low) {
+            if (use_low(matrix)) {
                 launch("low_dense_",matrix,matrix.rows,{src,w_.bind(matrix),w_.null(),residual,dst,states,selection},2);
                 return;
             }
@@ -290,7 +298,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         for (size_t i=0;i<m_.decoder.size();++i) {
             const auto& l=m_.decoder[i];
             const auto descriptors=slot_table.sub(i*batch*sizeof(CacheSlot),batch*sizeof(CacheSlot));
-            if (low) {
+            if (use_low(l.q) && l.q.tensor->type==l.k.tensor->type && l.q.tensor->type==l.v.tensor->type) {
                 small.origin=l.q.rows;small.extent=l.k.rows;
                 launch("low_qkv_",l.q,l.q.rows+l.k.rows+l.v.rows,
                        {x,w_.bind(l.self_norm),w_.bind(l.q),w_.bind(l.k),w_.bind(l.v),q,k,v,states,selection});
@@ -315,7 +323,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
                            MTLSizeMake(pair?m_.kv_heads:m_.q_heads,rows,1),128,&p,sizeof(p));
             }
             project(h,l.out,x,x);
-            if (low) launch("low_cross_",l.cq,l.cq.rows,{x,w_.bind(l.cross_norm),w_.bind(l.cq),q,states,selection});
+            if (use_low(l.cq)) launch("low_cross_",l.cq,l.cq.rows,{x,w_.bind(l.cross_norm),w_.bind(l.cq),q,states,selection});
             else {
                 rms(cmd,x,w_.bind(l.cross_norm),h,rows,m_.e,m_.dec_eps);
                 linear(cmd,w_,h,l.cq,q,rows,nullptr,{},1,0,true,false,fast_decode);
@@ -336,25 +344,26 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
                            MTLSizeMake(m_.q_heads,rows,cross_splits),128/cross_splits,&p,sizeof(p));
                 p.extent=cross_partials;
                 cmd.groups("decode_cross_merge",{cross_partial,h},MTLSizeMake(m_.q_heads,rows,1),32,&p,sizeof(p));
-            } else cmd.groups(mode_==KvMode::f16 ? "decode_cross_f16" : (low || nano) ? "decode_cross_128" : "decode_cross",
+            } else cmd.groups(mode_==KvMode::f16 ? "decode_cross_f16" : (low || wide) ? "decode_cross_128" : "decode_cross",
                               {q,memory,descriptors,states,h,selection,w_.bind(l.cq_norm)},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
             p.flags=0;
             project(h,l.co,x,x);
-            if (low) {
-                const auto& ff=l.ff;
+            const auto& ff=l.ff;
+            if (use_low(ff.gate) && ff.gate.tensor->type==ff.up.tensor->type) {
                 launch("low_gate_",ff.gate,ff.gate.rows,
                        {x,w_.bind(ff.norm),w_.bind(ff.gate),w_.bind(ff.up),w_.bind(ff.gate_bias),
                         w_.bind(ff.up_bias,ff.up_bias_first*4),gate,states,selection},
                        (ff.gate_bias?1u:0u)|(ff.up_bias?2u:0u));
-                launch("low_dense_",ff.down,ff.down.rows,
+                if (use_low(ff.down)) launch("low_dense_",ff.down,ff.down.rows,
                        {gate,w_.bind(ff.down),w_.bind(ff.down_bias),x,x,states,selection},ff.down_bias?3u:2u);
+                else linear(cmd,w_,gate,ff.down,x,rows,ff.down_bias,x,1,0,true,true);
             } else feed_forward(cmd,w_,l.ff,x,h,gate,up,rows,m_.e,m_.dec_eps,1,true,{},{},{},fast_decode);
         }
         p.out_width=m_.vocab;p.in_width=m_.e;p.extent=limit;p.rows=slots;p.flags=0;
         if (prefill) {
             cmd.threads("gather_prompt_tail",{x,h},size_t(slots)*m_.e,&p);
             rms(cmd,h,w_.bind(m_.dec_norm),h,slots,m_.e,m_.dec_eps);
-        } else if (!low) {
+        } else if (!low_head) {
             rms(cmd,x,w_.bind(m_.dec_norm),h,slots,m_.e,m_.dec_eps);
         }
         const bool mma=slots>=16 && m_.e%32==0;
@@ -362,7 +371,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             const bool mma8=full && pipes_.full_decode()==FullDecodeRoute::head8 && slots>=8 && slots<16;
             const uint32_t columns=mma || mma8 ? 64 : 32,rows=mma ? 16 : mma8 ? 8 : 4;
             p.keys=(m_.vocab+columns-1)/columns;
-            if (low) {
+            if (low_head) {
                 p.epsilon=m_.dec_eps;
                 cmd.groups(projection_name("low_head_",type),{x,w_.bind(m_.dec_norm),w_.bind(m_.emb),head_output,states,selection},
                            MTLSizeMake(p.keys,1,1),256,&p,sizeof(p),slots*m_.e*sizeof(float));

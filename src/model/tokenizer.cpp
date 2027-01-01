@@ -51,10 +51,11 @@ bool ScriptCount::no_space(std::string_view language) const {
 }
 Tokenizer::Tokenizer(const Gguf& g, uint32_t vocab)
     : pieces_(g.strings("tokenizer.ggml.tokens")),
-      languages_(g.strings("cohere_transcribe_v2.supported_languages")),
-      modes_(g.has("cohere_transcribe_v2.transcript_modes") ?
+      languages_(g.strings(g.has("stt.cohere_v2.prompt.languages") ? "stt.cohere_v2.prompt.languages" : "cohere_transcribe_v2.supported_languages")),
+      modes_(g.has("stt.cohere_v2.prompt.transcript_styles") ? g.strings("stt.cohere_v2.prompt.transcript_styles") :
+             g.has("cohere_transcribe_v2.transcript_modes") ?
             g.strings("cohere_transcribe_v2.transcript_modes") : std::vector<std::string_view>{}),
-      template_(g.strings("cohere_transcribe_v2.prompt_template")),
+      template_(g.strings(g.has("stt.cohere_v2.prompt.template") ? "stt.cohere_v2.prompt.template" : "cohere_transcribe_v2.prompt_template")),
       auto_(g.has("cohere_transcribe_v2.auto_language_token") ?
             g.string("cohere_transcribe_v2.auto_language_token") : "<|unklang|>") {
     if (pieces_.size() != vocab || template_.empty()) throw std::runtime_error("invalid tokenizer dimensions");

@@ -122,14 +122,14 @@ void run_transcription(const RunConfig& c,Session* resident) {
         std::optional<Session> single;
         Session& session=resident ? *resident : single.emplace(c);
         auto& model=session.model;
-        const bool adaptive=c.ane==AneMode::adaptive;
+        const bool requested_adaptive=c.ane==AneMode::adaptive;
         const bool bounded=c.nano_arena!=0;
-        const bool mixed=c.ane!=AneMode::off;
+        const bool compact=c.profile=="compact";
         const auto type=model.encoder.front().ff1.gate.tensor->type;
-        if (adaptive && (c.profile!="throughput" || model.d!=AneEncoder::width || model.encoder.size()!=48 ||
+        if (requested_adaptive && (c.profile!="throughput" || model.d!=AneEncoder::width || model.encoder.size()!=48 ||
                          (type!=WeightType::q8_0 && type!=WeightType::q4_0 && type!=WeightType::q3_k)))
             throw std::runtime_error("--ane-adaptive requires Full Q8_0, Q4_0 or Q3_K and --profile throughput");
-        if (mixed && (bounded || model.d!=AneEncoder::width || model.encoder.size()!=48))
+        if (c.ane!=AneMode::off && (bounded || model.d!=AneEncoder::width || model.encoder.size()!=48))
             throw std::runtime_error("the ANE bucket is defined for the Full 48-layer encoder");
         const auto& tokenizer=session.tokenizer;
         const auto prompt=tokenizer.prompt(c.language,c.mode);
@@ -141,6 +141,40 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const auto& model_hash=session.model_hash;
         const auto hash_ms=resident ? 0. : session.hash_ms;
         const auto* replay_path=app_env("ANE_REPLAY_ROUTE");
+        const uint32_t dec_batch=c.dec_batch.value_or(!compact && model.d==1280 && model.head==160 &&
+            (type==WeightType::q8_0 || type==WeightType::q3_k) ? 24 : 16);
+        const uint32_t requested_limit=bounded ? c.nano_arena : compact ? 1u : std::min(dec_batch,requested_adaptive ? 64u : 32u);
+        const uint32_t requested_enc=std::min({c.enc_batch,requested_limit,bounded ? 4u : 16u});
+
+        // Chunker returns a view into a reusable ring. Own only the prefetched prefix.
+        // A long PCM WAV cannot fit in one decoder wave even without silence cuts.
+        struct Pending {ChunkSpan span;std::vector<int16_t> pcm;};
+        std::deque<Pending> prefix_chunks;
+        if (!compact && !pcm.has_more_than(uint64_t(requested_limit)*model.clip*model.rate)) {
+            while (prefix_chunks.size()<requested_limit && !chunks.exhausted()) {
+                auto chunk=chunks.next();
+                if (!chunk) break;
+                prefix_chunks.push_back({chunk->span,{chunk->samples.begin(),chunk->samples.end()}});
+            }
+        }
+        const bool all_prefetched=chunks.exhausted();
+        const uint32_t batch_limit=all_prefetched ? uint32_t(prefix_chunks.size()) : requested_limit;
+        const uint32_t enc_limit=std::min(requested_enc,batch_limit);
+        const bool skip_ane=requested_adaptive && all_prefetched && batch_limit<=enc_limit && !(replay_path && *replay_path);
+        const bool adaptive=requested_adaptive && !skip_ane;
+        const bool mixed=c.ane!=AneMode::off && !skip_ane;
+        std::vector<int16_t> current_pcm;
+        auto next_chunk=[&]() -> std::optional<Chunker::Chunk> {
+            if (prefix_chunks.empty()) return all_prefetched ? std::nullopt : chunks.next();
+            const auto span=prefix_chunks.front().span;
+            current_pcm=std::move(prefix_chunks.front().pcm);
+            prefix_chunks.pop_front();
+            return Chunker::Chunk{span,current_pcm};
+        };
+        auto own_samples=[&](std::span<const int16_t> samples) {
+            if (samples.data()==current_pcm.data()) return std::move(current_pcm);
+            return std::vector<int16_t>(samples.begin(),samples.end());
+        };
         const auto package=mixed ? resolve_ane_package(c,model_hash.value,type,replay_path && *replay_path) : AnePackage{};
         // Overlap Core ML loading with Metal setup once the model digest is available.
         const bool reused_ane=mixed && package.ready() && session.ane!=nullptr;
@@ -158,7 +192,6 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const auto exe_hash_ms=resident ? 0. : session.exe_hash_ms;
         if (c.bench) sample_memory("before_pipelines");
         const auto shader_start=Clock::now();
-        const bool compact=c.profile=="compact";
         const auto pace_mode=c.pace=="eco" ? SP_PACE_ECO : c.pace=="max" ? SP_PACE_MAX : SP_PACE_BALANCED;
         AnePacing pacing(pace_mode,adaptive,reused_ane);
         if (!session.metal) session.metal.emplace(c,model);
@@ -173,19 +206,16 @@ void run_transcription(const RunConfig& c,Session* resident) {
             throw std::runtime_error("--nano-arena requires a Cohere Nano model and --profile compact");
         const size_t encoder_overlap_credit=model.encoder.front().ff1.gate.tensor->type==WeightType::q4_k ?
             25'000'000 : 22'000'000;
-        const uint32_t dec_batch=c.dec_batch.value_or(pipes.full_production() &&
-            (type==WeightType::q8_0 || type==WeightType::q3_k) ? 24 : 16);
-        const uint32_t batch_limit=bounded ? c.nano_arena : compact ? 1u : std::min(dec_batch,adaptive ? 64u : 32u);
-        const uint32_t enc_limit=std::min({c.enc_batch,batch_limit,bounded ? 4u : 16u});
+        // A one-slot short request must retain the requested cross-cache precision.
         const auto kv_mode=bounded ? (c.nano_arena==4 ? KvMode::b4 : KvMode::b8) :
-            pipes.default_q8_decode() && batch_limit>1 && !c.bench_families ? KvMode::f16 : KvMode::f32;
+            pipes.default_q8_decode() && requested_limit>1 && !c.bench_families ? KvMode::f16 : KvMode::f32;
         Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode,c.materialize_logits);
         const auto cross_frames=adaptive ? AneEncoder::row_bucket : Encoder::time_rows(model.clip*model.rate/model.hop);
         const auto cross_max=decoder.cross_bytes(cross_frames);
         const auto self_max=size_t(model.decoder.size())*std::min(model.max_ctx,model.max_length)*model.kv*4;
         // Adaptive admission uploads directly into free decoder slots. Only
         // the Metal lookahead path keeps a separate encoder pack of cross KV.
-        const auto cross_slots=adaptive ? batch_limit : batch_limit+enc_limit;
+        const auto cross_slots=adaptive || all_prefetched ? batch_limit : batch_limit+enc_limit;
         // Size for simultaneous prefill of every slot, including diagnostic
         // logits. The extra MB covers slot tables, token IDs and alignment.
         const size_t prefill_bytes=prompt.size()*(3*model.e+2*model.kv+2*model.u)*sizeof(float);
@@ -266,7 +296,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                 if (data.length) {
                     Digest key;
                     const auto settings=model_hash.value+"|"+std::to_string(c.ane_inflight)+"|"+
-                        std::to_string(enc_limit)+"|"+std::to_string(batch_limit)+"|"+std::to_string(c.k_step)+"|"+
+                        std::to_string(requested_enc)+"|"+std::to_string(requested_limit)+"|"+std::to_string(c.k_step)+"|"+
                         std::to_string(c.max_new_tokens)+"|"+std::to_string(c.materialize_logits)+"|"+
                         std::to_string(c.bench_families)+"|"+c.pace+"|"+c.chunker;
                     key.append(settings.data(),settings.size());
@@ -309,7 +339,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                             }
                         };
                         while (jobs.wait_credit(stop)) {
-                            auto chunk=chunks.next();
+                            auto chunk=next_chunk();
                             if (!chunk) break;
                             auto job=std::make_shared<EncoderJob>();
                             job->index=submitted++;job->span=chunk->span;
@@ -328,7 +358,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                             job->features.resize(size_t(job->frames)*model.mels);
                             if (adaptive && replay.empty() && job->index<EncoderQueue::window && !pacing.yielding()) {
                                 // The reader reuses its ring. Each task owns its samples.
-                                std::vector<int16_t> input(chunk->samples.begin(),chunk->samples.end());
+                                auto input=own_samples(chunk->samples);
                                 preparing.push_back(std::async(std::launch::async,[&mel,job,input=std::move(input)] {
                                     const auto now=Clock::now();
                                     mel.compute(input,job->features);
@@ -596,7 +626,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
             auto& scratch=extra ? *extra : arena;
             std::vector<CrossCache> pool(batch_limit),cross_storage;
             std::vector<uint32_t> idle_cache;
-            if (!bounded) for (uint32_t i=0;i<batch_limit+enc_limit;++i) {
+            if (!bounded) for (uint32_t i=0;i<cross_slots;++i) {
                 cross_storage.push_back(decoder.allocate_cross(arena,max_frames));
                 idle_cache.push_back(i);
             }
@@ -657,7 +687,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                     std::vector<Seq> sequences;
                     uint32_t rows=0;
                     for (size_t i=0;i<target;++i) {
-                        auto chunk=chunks.next();
+                        auto chunk=next_chunk();
                         if (!chunk) {eof=true;break;}
                         const auto frames=uint32_t(chunk->samples.size()/model.hop);
                         if (!frames) throw std::runtime_error("audio chunk has fewer than 160 samples");
@@ -761,7 +791,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                 const auto pack_target=((wanted+enc_limit-1)/enc_limit)*enc_limit;
                 std::vector<Job> jobs;
                 while (!eof && jobs.size()<pack_target && !idle_cache.empty() && submitted-index<2*batch_limit) {
-                    auto input=chunks.next();
+                    auto input=next_chunk();
                     if (!input) {eof=true;break;}
                     const auto frames=uint32_t(input->samples.size()/model.hop);
                     if (!frames) throw std::runtime_error("chunk "+std::to_string(submitted)+": fewer than 160 samples");
@@ -771,7 +801,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                     idle_cache.pop_back();
                     cross_storage[cache].frames=rows;
                     jobs.push_back({{input->span,submitted++,cache},
-                                    {input->samples.begin(),input->samples.end()},frames,rows});
+                                    own_samples(input->samples),frames,rows});
                     samples=input->span.end;
                     min_m=std::min(min_m,frames);max_m=std::max(max_m,frames);
                     min_t=std::min(min_t,rows);max_t=std::max(max_t,rows);
@@ -875,7 +905,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
             if (!bounded) {encoder_scratch_peak=scratch.peak();encoder_scratch_reserved=scratch.capacity();}
             if (!ready.empty() || !encoded_ready.empty() || !ordered.empty() || active_slots!=0 || index!=submitted)
                 throw std::runtime_error("unfinished decoder output ordering");
-        } else while (auto chunk=chunks.next()) {
+        } else while (auto chunk=next_chunk()) {
             @autoreleasepool {
                 const auto frames=uint32_t(chunk->samples.size()/model.hop);
                 if (!frames) throw std::runtime_error("chunk "+std::to_string(index)+": fewer than 160 samples");
@@ -950,7 +980,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
             model.gguf.strings(prefix+"transcript_modes") : std::vector<std::string_view>{}) : std::vector<std::string_view>{};
         std::set<std::string_view> formats;
         for (const auto& [key,tensor]:model.gguf.tensors())
-            if (!key.starts_with("ctc.") && !key.starts_with("wb.")) formats.insert(type_name(tensor.type));
+            if (!key.starts_with("ctc.") && !key.starts_with("ts.") && !key.starts_with("wb.")) formats.insert(type_name(tensor.type));
         std::ostringstream json;
         json.precision(10);
         if (pcm_sha256.empty()) pcm_sha256=pcm_digest.finish();

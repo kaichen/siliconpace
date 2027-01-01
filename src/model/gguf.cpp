@@ -81,6 +81,8 @@ const char* type_name(WeightType type) {
         case WeightType::q8_0: return "Q8_0";
         case WeightType::q3_k: return "Q3_K";
         case WeightType::q4_k: return "Q4_K";
+        case WeightType::q5_k: return "Q5_K";
+        case WeightType::q6_k: return "Q6_K";
     }
     invalid("unsupported tensor type " + std::to_string(uint32_t(type)));
 }
@@ -93,6 +95,8 @@ size_t row_bytes(WeightType type, uint64_t columns) {
         case WeightType::q8_0: block = 32; bytes = 34; break;
         case WeightType::q3_k: block = 256; bytes = 110; break;
         case WeightType::q4_k: block = 256; bytes = 144; break;
+        case WeightType::q5_k: block = 256; bytes = 176; break;
+        case WeightType::q6_k: block = 256; bytes = 210; break;
         default: invalid("unsupported tensor type " + std::to_string(uint32_t(type)));
     }
     if (!columns || columns % block) invalid("invalid tensor row for " + std::string(type_name(type)));

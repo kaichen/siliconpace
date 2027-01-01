@@ -28,7 +28,7 @@ Weights::Weights(const Device& device,const Gguf& file) : sentinel_(device.share
     const size_t limit=device.gpu.maxBufferLength/page*page;
     std::vector<const Tensor*> active;
     for (const auto& [name,t] : file.tensors())
-        if (!name.starts_with("wb.") && !name.starts_with("ctc.")) active.push_back(&t);
+        if (!name.starts_with("ts.") && !name.starts_with("wb.") && !name.starts_with("ctc.")) active.push_back(&t);
     std::ranges::sort(active,{},&Tensor::offset);
     auto up=[&](size_t x){return (x+page-1)/page*page;};
     size_t begin=0, end=0;

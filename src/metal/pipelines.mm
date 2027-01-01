@@ -50,8 +50,8 @@ std::string_view down_variant() {
 #define DECODE_NAMES(F) "decode_gemv_" #F, "decode_small_m_" #F, "head_tile_" #F, "decode_qkv_" #F, "decode_gate_up_" #F, \
     "head_tile_max_" #F, "head_tile_mma_" #F, "head_tile_mma8_" #F
 #define LOW_NAMES(F) "low_qkv_" #F, "low_cross_" #F, "low_dense_" #F, "low_gate_" #F, "low_head_" #F
-constexpr std::string_view functions[]={LOW_NAMES(q8_0),LOW_NAMES(q4_0),
-    "gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemv","gemv_batch",
+constexpr std::string_view functions[]={LOW_NAMES(q8_0),LOW_NAMES(q4_0),LOW_NAMES(q3_k),LOW_NAMES(q4_k),
+    "gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemm_q5_k","gemm_q6_k","gemv","gemv_batch",
     "enc_m1_direct_f16","enc_rms_packed","enc_gate_packed_q8_0",
     "dec_mma8_direct_q8_0","probe_simd_lane_map",
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
@@ -66,6 +66,7 @@ constexpr std::string_view functions[]={LOW_NAMES(q8_0),LOW_NAMES(q4_0),
     "enc_rope_panel","enc_store_half","enc_copy_rows","enc_conv_panel",
     "cross_pack_kv_q8","cross_pack_kv_q4","dec_rope_page_f16","dec_rope_page_q8",
     "dec_attn_self_f16","dec_attn_self_q8","dec_attn_cross_q8","dec_attn_cross_q4","dec_mv_q4_k",
+    ENCODER_NAMES(q5_k),ENCODER_NAMES(q6_k),DECODE_NAMES(q5_k),DECODE_NAMES(q6_k),
     ENCODER_NAMES(f32),ENCODER_NAMES(f16),ENCODER_NAMES(q4_0),ENCODER_NAMES(q8_0),ENCODER_NAMES(q4_k),ENCODER_NAMES(q3_k),
     DECODE_NAMES(f32),DECODE_NAMES(f16),DECODE_NAMES(q4_0),DECODE_NAMES(q8_0),DECODE_NAMES(q4_k),DECODE_NAMES(q3_k)};
 #undef LOW_NAMES
@@ -123,6 +124,8 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
             full_decode_=FullDecodeRoute::split;
         else if (route=="mma-head8" || (route.empty() && full_production_ && type==WeightType::q3_k))
             full_decode_=FullDecodeRoute::head8;
+        else if (route.empty() && throughput && !diagnostic_logits &&
+                 (type==WeightType::q4_0 || type==WeightType::q4_k)) full_decode_=FullDecodeRoute::split;
         else if (route=="mma") full_decode_=FullDecodeRoute::mma;
         else if (route=="mma-tail") full_decode_=FullDecodeRoute::tail;
         // Explicit experiment routes keep the FP32 control cache.
@@ -149,6 +152,21 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
     options.languageVersion=MTLLanguageVersion3_1;
     options.mathMode=MTLMathModeSafe;
     options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+    std::array<bool,size_t(WeightType::q6_k)+1> active_types{};
+    if (model) for (const auto& [name,tensor]:model->gguf.tensors())
+        if (!name.starts_with("ctc.") && !name.starts_with("ts.") && !name.starts_with("wb.")) active_types[size_t(tensor.type)]=true;
+    nano_throughput_=model && throughput && !nano_slots && !diagnostic_logits && model->d==768 && model->head==96;
+    // K-quant Nano changes greedy tokens with half MMA projections on long batches.
+    nano_mma_=nano_throughput_ && model->emb.tensor->type==WeightType::q8_0 &&
+        model->encoder.front().ff1.gate.tensor->type==WeightType::q8_0;
+    low_decode_=model && throughput && !nano_slots && !diagnostic_logits && model->e==1024 && model->a==128 &&
+        model->q_heads==2*model->kv_heads && model->u%128==0;
+    // Exclude unused specializations before source compilation as well as PSO creation.
+    NSMutableDictionary* macros=[NSMutableDictionary dictionary];
+    if (!model || active_types[size_t(WeightType::q5_k)] || active_types[size_t(WeightType::q6_k)]) macros[@"MIXED_K"]=@1;
+    if (!model || (low_decode_ && active_types[size_t(WeightType::q3_k)])) macros[@"LOW_Q3_K"]=@1;
+    if (!model || (low_decode_ && active_types[size_t(WeightType::q4_k)])) macros[@"LOW_Q4_K"]=@1;
+    options.preprocessorMacros=macros;
     id<MTLLibrary> library=[device.gpu newLibraryWithSource:@(shader_source) options:options error:&error];
     if (!library) throw std::runtime_error("Metal source compile failed: "+explanation(error));
     MTLBinaryArchiveDescriptor* archive_desc=[MTLBinaryArchiveDescriptor new];
@@ -159,28 +177,12 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         archive_desc.url=nil;
         archive=[device.gpu newBinaryArchiveWithDescriptor:archive_desc error:&error];
     }
-    std::array<bool,13> active_types{};
-    if (model) for (const auto& [name,tensor]:model->gguf.tensors())
-        if (!name.starts_with("ctc.") && !name.starts_with("wb.")) active_types[size_t(tensor.type)]=true;
-    // The fused route uses one format throughout, including the tied LM head.
-    if (model && throughput && !diagnostic_logits && model->e==1024 && model->a==128 &&
-        model->q_heads==2*model->kv_heads && model->u%128==0) {
-        const auto type=model->emb.tensor->type;
-        low_decode_=type==WeightType::q8_0 || type==WeightType::q4_0;
-        for (const auto& l:model->decoder)
-            for (auto m:{l.q,l.k,l.v,l.out,l.cq,l.co,l.ff.gate,l.ff.up,l.ff.down})
-                low_decode_ &= m.tensor->type==type;
-    }
-    nano_q8_=model && low_decode_ && !nano_slots && model->d==768 && model->head==96 &&
-        model->emb.tensor->type==WeightType::q8_0 && model->encoder.front().ff1.gate.tensor->type==WeightType::q8_0;
     auto needed=[&](std::string_view name) {
         if (!model) return true;
-        if (name.starts_with("low_"))
-            return low_decode_ && name.ends_with(model->emb.tensor->type==WeightType::q8_0 ? "_q8_0" : "_q4_0");
+        if (name.starts_with("low_") && !low_decode_) return false;
         if (name=="decode_cross_f16" || name=="decode_cross_fused_f16" || name=="decode_down64_q8_0")
             return default_q8_decode_;
-        if (nano_q8_ && (name=="dec_mma8_direct_q8_0" || name=="dec_mma8_q8_0" ||
-            name=="dec_mma_q8_0" || name=="dec_gate2_q8_0" || name=="decode_down8_q8_0")) return true;
+        if (nano_mma_ && name=="decode_down8_q8_0") return active_types[size_t(WeightType::q8_0)];
         if (name=="decode_cross_fused" && full_model_ && low_decode_ && model->emb.tensor->type==WeightType::q4_0)
             return true;
         if (name.starts_with("decode_down") || name=="decode_cross_fused")
@@ -188,8 +190,8 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if (name=="enc_rms_packed" || name=="enc_gate_packed_q8_0")
             return full_model_ && active_types[size_t(WeightType::q8_0)];
         if (name=="dec_mma8_direct_q8_0")
-            return active_types[size_t(WeightType::q8_0)] && (nano_slots || full_decode_!=FullDecodeRoute::control);
-        if (name=="enc_attn_pack_96" || name=="enc_attn_mma_packed_96") return nano_q8_;
+            return active_types[size_t(WeightType::q8_0)] && (nano_slots || nano_mma_ || full_decode_!=FullDecodeRoute::control);
+        if (name=="enc_attn_pack_96" || name=="enc_attn_mma_packed_96") return nano_throughput_;
         if (name=="enc_attn_mma_padded_160") return false;
         if (name=="enc_attn_mma_160") return full_model_ && full_mma_attention(full_production_);
         if (name=="enc_attn_pack_160")
@@ -217,7 +219,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if ((name.ends_with("attn_160") && model->head!=160) || (name=="enc_attn_96" && model->head!=96)) return false;
         if (!nano_slots && (name.starts_with("dec_rope_page_") || name.starts_with("dec_attn_") ||
             name.starts_with("cross_pack_kv_") || ((name.starts_with("dec_mma") || name.starts_with("dec_gate2_")) &&
-            full_decode_==FullDecodeRoute::control) ||
+            !nano_mma_ && full_decode_==FullDecodeRoute::control) ||
             name=="enc_attn_96_half" || name=="enc_copy_rows" || name=="enc_rope_panel" || name=="enc_store_half" || name=="enc_conv_panel"))
             return false;
         if (nano_slots==4 && (name=="dec_rope_page_q8" || name=="dec_attn_self_q8" || name=="dec_attn_cross_q4" || name=="cross_pack_kv_q4")) return false;
@@ -228,7 +230,8 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if (name.starts_with("dec_attn_") || name.starts_with("dec_rope_page_")) return true;
         constexpr std::pair<std::string_view,WeightType> suffixes[]{
             {"_f32",WeightType::f32},{"_f16",WeightType::f16},{"_q4_0",WeightType::q4_0},
-            {"_q8_0",WeightType::q8_0},{"_q3_k",WeightType::q3_k},{"_q4_k",WeightType::q4_k}};
+            {"_q8_0",WeightType::q8_0},{"_q3_k",WeightType::q3_k},{"_q4_k",WeightType::q4_k},
+            {"_q5_k",WeightType::q5_k},{"_q6_k",WeightType::q6_k}};
         for (const auto& [suffix,type]:suffixes) if (name.ends_with(suffix)) return active_types[size_t(type)];
         return true;
     };
@@ -341,7 +344,7 @@ void Commands::commit_family() {
 }
 void Commands::select_family(std::string_view name) {
     if (window_.empty()) return;
-    for (auto suffix:{"_q8_0","_q4_0","_q4_k","_q3_k","_f16","_f32"})
+    for (auto suffix:{"_q8_0","_q4_0","_q4_k","_q3_k","_q5_k","_q6_k","_f16","_f32"})
         if (name.ends_with(suffix)) {name.remove_suffix(std::string_view(suffix).size());break;}
     if (family_dispatches_ && name!=family_) {
         // Commit in queue order before encoding the next consumer of the same arena.
@@ -425,6 +428,8 @@ std::string projection_name(std::string_view prefix,WeightType type) {
         case WeightType::q8_0: suffix="q8_0";break;
         case WeightType::q3_k: suffix="q3_k";break;
         case WeightType::q4_k: suffix="q4_k";break;
+        case WeightType::q5_k: suffix="q5_k";break;
+        case WeightType::q6_k: suffix="q6_k";break;
     }
     if (!suffix) throw std::runtime_error("unsupported projection type");
     return std::string(prefix)+suffix;
@@ -456,9 +461,9 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
     std::string specialized;
     NSUInteger threads=128;
     // Wide decoder down projections retain FP32 operands. Reuse each Q8 block over the active rows.
-    if (fast_decode && (cmd.full_decode()==FullDecodeRoute::split || cmd.nano_q8()) &&
+    if (fast_decode && (cmd.full_decode()==FullDecodeRoute::split || cmd.nano_throughput()) &&
         (flags&8) && type==WeightType::q8_0 && in==3072 && out==1024) {
-        if (cmd.nano_q8() || rows==2 || (rows>=20 && rows<=32)) {
+        if (cmd.nano_throughput() || rows==2 || (rows>=20 && rows<=32)) {
             const uint32_t tile=rows==2 ? 2 : 8;
             cmd.groups(rows==2 ? "decode_down2_q8_0" : "decode_down8_q8_0",{x,w,b,residual,y},
                        MTLSizeMake(out/4,(rows+tile-1)/tile,1),128,&p,sizeof(p));
@@ -523,6 +528,8 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
             case WeightType::q8_0: name="gemm_q8_0";break;
             case WeightType::q4_0: name="gemm_q4_0";break;
             case WeightType::q4_k: name="gemm_q4_k";break;
+            case WeightType::q5_k: name="gemm_q5_k";break;
+            case WeightType::q6_k: name="gemm_q6_k";break;
             case WeightType::q3_k: name="gemm_q3_k";break;
         }
         groups=MTLSizeMake((out+31)/32,(rows+31)/32,1);
@@ -576,7 +583,7 @@ void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
     const bool small=batch && rows<=32;
     const bool tiled=rows>=32 && width%32==0 && (!batch || rows>32);
     const bool decoder_tile=fast_decode && rows>=3 && width%32==0 &&
-        (rows<=16 || (cmd.nano_q8() && rows<=32) || (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
+        (rows<=16 || (cmd.nano_throughput() && rows<=32) || (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
     if ((half || decoder_tile || tiled || (small && width%128==0)) && type==ff.up.tensor->type) {
         Dispatch p{};
         p.rows=rows;p.in_width=width;p.out_width=ff.gate.rows;

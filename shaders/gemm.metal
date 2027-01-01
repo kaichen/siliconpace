@@ -56,6 +56,10 @@ GEMM(gemm_q4_0,2)
 GEMM(gemm_q8_0,8)
 GEMM(gemm_q3_k,11)
 GEMM(gemm_q4_k,12)
+#ifdef MIXED_K
+GEMM(gemm_q5_k,13)
+GEMM(gemm_q6_k,14)
+#endif
 
 inline float simd_dot_weight(device const float* x, device const uchar* w,
                              constant Dispatch& p, uint lane) {

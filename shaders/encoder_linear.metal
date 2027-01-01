@@ -101,6 +101,10 @@ ENC_FORMAT(q4_0,2)
 ENC_FORMAT(q8_0,8)
 ENC_FORMAT(q3_k,11)
 ENC_FORMAT(q4_k,12)
+#ifdef MIXED_K
+ENC_FORMAT(q5_k,13)
+ENC_FORMAT(q6_k,14)
+#endif
 ENC_TILE(decode_down64_q8_0,8,64,32,false)
 
 template<uint Format,uint Rows>
@@ -188,6 +192,14 @@ GATE_TILE(q4_0,2,64)
 GATE_TILE(q8_0,8,32)
 GATE_TILE(q8_0,8,64)
 GATE_TILE(q4_k,12,32)
+#ifdef MIXED_K
+GATE_TILE(q5_k,13,32)
+GATE_TILE(q6_k,14,32)
+#endif
 GATE_TILE(q4_k,12,64)
+#ifdef MIXED_K
+GATE_TILE(q5_k,13,64)
+GATE_TILE(q6_k,14,64)
+#endif
 GATE_TILE(q3_k,11,32)
 GATE_TILE(q3_k,11,64)

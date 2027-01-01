@@ -356,6 +356,10 @@ PcmReader::PcmReader(const std::filesystem::path& input,bool pcm_only,uint32_t m
 PcmReader::~PcmReader() = default;
 std::string_view PcmReader::decoder() const {return impl_->decoder;}
 
+bool PcmReader::has_more_than(uint64_t samples) const {
+    return impl_->file.is_open() && impl_->remaining/2>samples;
+}
+
 size_t PcmReader::read(std::span<int16_t> output) {
     auto& p=*impl_;
     if (p.file.is_open()) {

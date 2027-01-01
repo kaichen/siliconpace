@@ -19,23 +19,25 @@ Buffer copy(const Device& d,std::span<const float> data) {
     return b;
 }
 #if FLASH_HAS_GGML_ORACLE
-void q3_case(const Device& dev,const Pipelines& pipes,std::span<const std::byte> raw,uint32_t k,uint32_t n) {
+void quant_case(const Device& dev,const Pipelines& pipes,std::span<const std::byte> raw,uint32_t k,uint32_t n,WeightType type=WeightType::q3_k) {
     constexpr uint32_t m=37;
-    const auto stride=row_bytes(WeightType::q3_k,k);
+    const auto stride=row_bytes(type,k);
     CHECK(raw.size()==stride*n);
     std::vector<float> unpacked(size_t(k)*n),scalar(unpacked.size()),inputs(size_t(m)*k);
-    ggml_get_type_traits(GGML_TYPE_Q3_K)->to_float(raw.data(),unpacked.data(),int64_t(unpacked.size()));
-    for (size_t b=0;b<raw.size()/110;++b)
-        dequantize_q3_k(std::span<const std::byte,110>(raw.data()+b*110,110),
-                        std::span<float,256>(scalar.data()+b*256,256));
-    CHECK(unpacked==scalar);
+    ggml_get_type_traits(static_cast<ggml_type>(type))->to_float(raw.data(),unpacked.data(),int64_t(unpacked.size()));
+    if (type==WeightType::q3_k) {
+        for (size_t b=0;b<raw.size()/110;++b)
+            dequantize_q3_k(std::span<const std::byte,110>(raw.data()+b*110,110),
+                            std::span<float,256>(scalar.data()+b*256,256));
+        CHECK(unpacked==scalar);
+    }
     auto weights=dev.shared(raw.size()),null=dev.shared(256);
     std::memcpy(weights.contents(),raw.data(),raw.size());
     std::memset(null.contents(),0,null.bytes);
     auto gather=dev.shared(unpacked.size()*4),ids=dev.shared(n*4);
     std::iota(static_cast<uint32_t*>(ids.contents()),static_cast<uint32_t*>(ids.contents())+n,0u);
     Dispatch p{};
-    p.in_width=k;p.out_width=n;p.weight_stride=stride;p.type=11;p.flags=1;
+    p.in_width=k;p.out_width=n;p.weight_stride=stride;p.type=uint32_t(type);p.flags=1;
     Commands embed(dev,pipes);
     embed.threads("embed_rows",{ids,weights,null,gather},unpacked.size(),&p);
     embed.finish();
@@ -45,7 +47,7 @@ void q3_case(const Device& dev,const Pipelines& pipes,std::span<const std::byte>
     for (const auto [rows,dec_mma]:std::array{std::pair{1u,false},std::pair{4u,false},std::pair{9u,false},
                                              std::pair{m,false},std::pair{4u,true},std::pair{8u,true},std::pair{16u,true}}) {
         Commands cmd(dev,pipes);
-        dense(cmd,x,weights,null,null,y,rows,k,n,WeightType::q3_k,0,1,rows==4 || dec_mma,0,dec_mma);
+        dense(cmd,x,weights,null,null,y,rows,k,n,type,0,1,rows==4 || dec_mma,0,dec_mma);
         cmd.finish();
         const auto* actual=static_cast<const float*>(y.contents());
         for (uint32_t r=0;r<rows;++r) for (uint32_t c=0;c<n;++c) {
@@ -59,7 +61,7 @@ void q3_case(const Device& dev,const Pipelines& pipes,std::span<const std::byte>
         }
     }
 }
-void q3_numerics(const Device& dev,const Pipelines& pipes) {
+void quant_numerics(const Device& dev,const Pipelines& pipes) {
     constexpr uint32_t columns=9;
     std::array<std::byte,columns*110> corners{};
     const _Float16 multiplier=0.0625f;
@@ -75,14 +77,28 @@ void q3_numerics(const Device& dev,const Pipelines& pipes) {
         }
         std::memcpy(b+108,&multiplier,sizeof(multiplier));
     }
-    q3_case(dev,pipes,corners,256,columns);
+    quant_case(dev,pipes,corners,256,columns);
     const auto model=root/"models/cohere-transcribe-2-nano-q3_k_s.gguf";
     if (std::filesystem::exists(model)) {
         Gguf file(model);
         const auto& tensor=file.tensor("enc.blk.0.ff1.gate.weight");
         CHECK(tensor.type==WeightType::q3_k);
-        q3_case(dev,pipes,{file.mapping()->data()+tensor.offset,row_bytes(tensor.type,tensor.shape[0])*columns},
+        quant_case(dev,pipes,{file.mapping()->data()+tensor.offset,row_bytes(tensor.type,tensor.shape[0])*columns},
                 uint32_t(tensor.shape[0]),columns);
+    }
+    for (auto type:{WeightType::q4_k,WeightType::q5_k,WeightType::q6_k}) {
+        const auto stride=row_bytes(type,256);
+        std::vector<std::byte> raw(columns*stride);
+        for (size_t i=0;i<raw.size();++i) raw[i]=std::byte((i*79+i/5)%256);
+        for (size_t i=0;i<raw.size();i+=stride) {
+            const _Float16 scale=0.0009765625f,minimum=0.00048828125f;
+            if (type==WeightType::q6_k) std::memcpy(raw.data()+i+208,&scale,2);
+            else {
+                std::memcpy(raw.data()+i,&scale,2);
+                std::memcpy(raw.data()+i+2,&minimum,2);
+            }
+        }
+        quant_case(dev,pipes,raw,256,columns,type);
     }
 }
 void cache_quantization(const Device& dev,const Pipelines& pipes) {
@@ -127,11 +143,12 @@ void low_projections(const Device& d,const Pipelines& pipes,WeightType type) {
     const auto stride=row_bytes(type,width);
     auto w=d.shared(cols*stride);
     auto* data=static_cast<uint8_t*>(w.contents());
-    const uint32_t block=type==WeightType::q8_0 ? 34 : 18;
+    const uint32_t block=row_bytes(type,type==WeightType::q3_k || type==WeightType::q4_k ? 256 : 32);
     for (uint32_t i=0;i<cols*stride;i+=block) {
         const _Float16 scale=_Float16((1+i%13)*.0001f);
-        std::memcpy(data+i,&scale,2);
-        for (uint32_t j=2;j<block;++j) data[i+j]=uint8_t(i*23+j*17);
+        for (uint32_t j=0;j<block;++j) data[i+j]=uint8_t(i*23+j*17);
+        std::memcpy(data+i+(type==WeightType::q3_k ? 108 : 0),&scale,2);
+        if (type==WeightType::q4_k) std::memcpy(data+i+2,&scale,2);
     }
     std::vector<float> input(width*4),g(width);
     for (size_t i=0;i<input.size();++i) input[i]=float(int(i%41)-20)/31;
@@ -196,6 +213,8 @@ void low_projections(const Device& d,const Pipelines& pipes,WeightType type) {
     }
 }
 void gemms(const Device& d,const Pipelines& p) {
+    for (auto type:{WeightType::q8_0,WeightType::q4_0,WeightType::q3_k,WeightType::q4_k})
+        low_projections(d,p,type);
     constexpr uint32_t rows=33, k=256, out=9;
     std::vector<float> x(rows*k), reference(out*k);
     for (size_t i=0;i<x.size();++i) x[i]=float(int(i%19)-9)/32;
@@ -238,12 +257,13 @@ void gemms(const Device& d,const Pipelines& p) {
                         value=0.25f*(g<4 ? 3 : 20)*nibble-0.125f*(g<4 ? 2 : 37);
                         break;
                     }
-                    case WeightType::q3_k: throw std::logic_error("Q3_K has its own pinned oracle fixture");
+                    case WeightType::q5_k:
+                    case WeightType::q6_k:
+                    case WeightType::q3_k: throw std::logic_error("covered by GGML oracle fixtures");
                 }
                 reference[r*k+j]=value;
             }
         }
-        if (type==WeightType::q8_0 || type==WeightType::q4_0) low_projections(d,p,type);
         for (auto n:{1u,4u,9u,rows}) {
             // The 33rd row crosses both the 32-row Q8 projection tile and
             // the 16-row token head. Nine columns exercise both tail masks.
@@ -1033,7 +1053,7 @@ int main(int argc,char** argv) {
         Pipelines pipes(d,argv[1]);
         gemms(d,pipes);
 #if FLASH_HAS_GGML_ORACLE
-        q3_numerics(d,pipes);
+        quant_numerics(d,pipes);
         cache_quantization(d,pipes);
 #endif
         wide_down(d,pipes);

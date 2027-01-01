@@ -14,7 +14,8 @@ public:
               uint32_t nano_slots=0,bool diagnostic_logits=false,bool throughput=false,AnePacing* pacing=nullptr);
     id<MTLComputePipelineState> get(std::string_view name) const;
     static std::string_view revision();
-    bool nano_q8() const {return nano_q8_;}
+    bool nano_throughput() const {return nano_throughput_;}
+    bool nano_mma() const {return nano_mma_;}
     bool low_decode() const {return low_decode_;}
     unsigned hits() const { return hits_; }
     bool full_model() const {return full_model_;}
@@ -34,7 +35,7 @@ public:
 private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
     unsigned hits_=0;
-    bool low_decode_=false,nano_q8_=false;
+    bool low_decode_=false,nano_throughput_=false,nano_mma_=false;
     bool full_model_=false;
     bool full_production_=false,default_q8_decode_=false,dynamic_caching_=false,direct_lane_ok_=false;
     FullDecodeRoute full_decode_=FullDecodeRoute::control;
@@ -50,7 +51,7 @@ public:
     void commit();
     double wait() const;
     double finish(AnePacing::Stage stage=AnePacing::Stage::cross);
-    bool nano_q8() const {return pipes_.nano_q8();}
+    bool nano_throughput() const {return pipes_.nano_throughput();}
     bool adaptive() const {return pipes_.adaptive();}
     bool full_model() const {return pipes_.full_model();}
     bool default_q8_decode() const {return pipes_.default_q8_decode();}

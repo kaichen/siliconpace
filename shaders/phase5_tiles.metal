@@ -13,7 +13,9 @@ inline uint projection_byte(uint value,uint index) {return (value>>(8*index))&25
 template<uint Format,uint Lanes,uint Count>
 inline void projection_load(device const uchar* row,uint base,uint first,uint lane,
                             thread ProjectionBlock& cache,thread half4 (&values)[Count]) {
-    if constexpr (Format==8 || Format==2) {
+    if constexpr (Format>=13) {
+        for (uint i=0;i<Count;++i) values[i]=half4(weight4<Format>(row,base+first+4*i,0));
+    } else if constexpr (Format==8 || Format==2) {
         const auto block=row+(base/32)*(Format==8?34:18);
         const ushort leader=ushort(lane&~(Lanes-1));
         float d=lane==leader ? float(*reinterpret_cast<device const half*>(block)) : 0;
@@ -250,6 +252,10 @@ PHASE5_FORMAT(q4_0,2)
 PHASE5_FORMAT(q8_0,8)
 PHASE5_FORMAT(q3_k,11)
 PHASE5_FORMAT(q4_k,12)
+#ifdef MIXED_K
+PHASE5_FORMAT(q5_k,13)
+PHASE5_FORMAT(q6_k,14)
+#endif
 
 kernel void enc_m1_direct_f16(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]],
     device const float* bias [[buffer(2)]],device const float* residual [[buffer(3)]],device float* y [[buffer(4)]],
