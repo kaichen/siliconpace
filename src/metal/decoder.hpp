@@ -11,6 +11,7 @@ struct CrossCache {
     struct Layer {Buffer k,v;};
     std::vector<Layer> layers;
     uint32_t frames=0,lease=0;
+    bool retryable=false;
 };
 struct DecodeResult {
     std::vector<uint32_t> ids;
@@ -36,7 +37,8 @@ public:
                     std::span<float> first_gen_logits={}) const;
     std::vector<float> diagnostic_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const;
     std::vector<float> diagnostic_step_logits(Arena& arena,const CrossCache& cache,std::span<const uint32_t> prefix) const;
-    double prepare_batch(Arena& scratch,Buffer encoded,std::span<const CrossCache* const> caches,Buffer persistent) const;
+    double prepare_batch(Arena& scratch,Buffer encoded,std::span<const CrossCache* const> caches,Buffer persistent,
+                         bool reuse_encoded=false) const;
     size_t cross_bytes(uint32_t frames) const;
     double prepare_bounded(Arena& arena,Buffer encoded,std::span<const Seq> sequences,std::span<const CrossCache> caches) const;
 private:

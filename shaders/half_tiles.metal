@@ -428,7 +428,7 @@ kernel void head_tile_mma_##NAME(device const float* x [[buffer(0)]],device cons
     uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]], \
     uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float scratch[1600]; \
-    half_matrix<F,16,float,false,(F==8),true>(x,w,x,x,partial,x,p,group,tid,sg,lane,scratch); \
+    half_matrix<F,16,float,false,(F==8 || F==2),true>(x,w,x,x,partial,x,p,group,tid,sg,lane,scratch); \
 } \
 kernel void head_tile_mma8_##NAME(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]], \
     device float* partial [[buffer(2)]],constant Dispatch& p [[buffer(3)]], \
@@ -474,13 +474,17 @@ kernel void enc_gate_packed_q8_0(device const half* x [[buffer(0)]],device const
     half_gate<8,64,true>(x,wg,wu,gb,ub,output,tile_max,p,group,tid,sg,lane,scratch);
 }
 
-// Direct register-fed 8-row Q8_0 MMA kernel: each SIMD group owns disjoint
+// Direct register-fed 8-row Q8_0/Q4_0 MMA kernel: each SIMD group owns disjoint
 // output columns, so avoiding threadgroup weight staging removes all K-loop
 // barriers and threadgroup SRAM usage across Apple Silicon generations.
-kernel void dec_mma8_direct_q8_0(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]],
-    device const float* bias [[buffer(2)]],device const float* residual [[buffer(3)]],device float* y [[buffer(4)]],
-    constant Dispatch& p [[buffer(5)]],uint2 group [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+template<uint F>
+inline float direct_code(device const uchar* b,uint i) {
+    if constexpr (F==8) return float(reinterpret_cast<device const char*>(b+2)[i]);
+    return float(int((b[2+(i&15)]>>((i>>4)*4))&15)-8);
+}
+template<uint F>
+inline void direct_mma8(device const float* x,device const uchar* w,device const float* bias,
+    device const float* residual,device float* y,constant Dispatch& p,uint2 group,uint sg,uint lane) {
     constexpr uint Rows=8,Cols=64;
     const uint row0=group.y*Rows,col0=group.x*Cols;
     const uint lrow=(lane/4 & 4)+(lane/2 & 3),lcol=(lane/4 & 2)*2+(lane%2)*2;
@@ -493,7 +497,7 @@ kernel void dec_mma8_direct_q8_0(device const float* x [[buffer(0)]],device cons
     auto lo=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     auto hi=make_filled_simdgroup_matrix<float,8,8>(0.0f);
     for (uint base=0;base<p.in_width;base+=32) {
-        const uint off=(base>>5)*34;
+        const uint off=(base>>5)*(F==8 ? 34 : 18);
         const auto b00=w00+off,b01=w01+off,b10=w10+off,b11=w11+off;
         const float s00=float(*reinterpret_cast<device const half*>(b00));
         const float s01=float(*reinterpret_cast<device const half*>(b01));
@@ -505,11 +509,11 @@ kernel void dec_mma8_direct_q8_0(device const float* x [[buffer(0)]],device cons
             simdgroup_half8x8 lhs,r0,r1;
             lhs.thread_elements()[0]=half(xv[0]);
             lhs.thread_elements()[1]=half(xv[1]);
-            const uint qi=2+k+lrow;
-            r0.thread_elements()[0]=half(s00*float(reinterpret_cast<device const char*>(b00)[qi]));
-            r0.thread_elements()[1]=half(s01*float(reinterpret_cast<device const char*>(b01)[qi]));
-            r1.thread_elements()[0]=half(s10*float(reinterpret_cast<device const char*>(b10)[qi]));
-            r1.thread_elements()[1]=half(s11*float(reinterpret_cast<device const char*>(b11)[qi]));
+            const uint qi=k+lrow;
+            r0.thread_elements()[0]=half(s00*direct_code<F>(b00,qi));
+            r0.thread_elements()[1]=half(s01*direct_code<F>(b01,qi));
+            r1.thread_elements()[0]=half(s10*direct_code<F>(b10,qi));
+            r1.thread_elements()[1]=half(s11*direct_code<F>(b11,qi));
             simdgroup_multiply_accumulate(lo,lhs,r0,lo);
             simdgroup_multiply_accumulate(hi,lhs,r1,hi);
         }
@@ -526,6 +530,18 @@ kernel void dec_mma8_direct_q8_0(device const float* x [[buffer(0)]],device cons
         if (c1<p.out_width) y[output_index(p,r,c1)]=epilogue(hi.thread_elements()[0],bias,residual,p,r,c1);
         if (c1+1<p.out_width) y[output_index(p,r,c1+1)]=epilogue(hi.thread_elements()[1],bias,residual,p,r,c1+1);
     }
+}
+kernel void dec_mma8_direct_q8_0(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],device const float* residual [[buffer(3)]],device float* y [[buffer(4)]],
+    constant Dispatch& p [[buffer(5)]],uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    direct_mma8<8>(x,w,bias,residual,y,p,group,sg,lane);
+}
+kernel void dec_mma8_direct_q4_0(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],device const float* residual [[buffer(3)]],device float* y [[buffer(4)]],
+    constant Dispatch& p [[buffer(5)]],uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    direct_mma8<2>(x,w,bias,residual,y,p,group,sg,lane);
 }
 
 kernel void scale_swiglu_rows(device const float* x [[buffer(0)]],device half* y [[buffer(1)]],

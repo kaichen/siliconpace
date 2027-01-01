@@ -101,7 +101,73 @@ kernel void NAME(device const float* q [[buffer(0)]],device const uchar* arena [
     fused_cross<T>(q,arena,slots,state,selected,output,q_gamma,p,group,simd,lane,split); \
 }
 FUSED_CROSS(decode_cross_fused,float)
-FUSED_CROSS(decode_cross_fused_f16,half)
+// Each lane owns (lane, lane+32, lane+64, lane+96) in one half4.
+// This keeps the RMS reduction order while streaming contiguous head frames.
+inline void cross_half(device const float* q,device const uchar* arena,device const CacheSlot* slots,
+    device const DecodeState* state,device const uint* selected,device float* output,
+    device const float* gamma,constant Dispatch& p,uint3 group,uint sg,uint lane,uint groups,uint splits,
+    threadgroup float* parts) {
+    const uint slot=selected[group.y/p.origin],stripe=group.y*p.heads+group.x;
+    const uint count=state[slot].stopped ? 0 : slots[slot].frames;
+    const uint part=group.z*groups+sg;
+    const uint first=count*part/(groups*splits),last=count*(part+1)/(groups*splits);
+    const uint off=group.x*count*32+lane;
+    auto keys=reinterpret_cast<device const half4*>(arena+slots[slot].cross_key)+off;
+    auto values=reinterpret_cast<device const half4*>(arena+slots[slot].cross_value)+off;
+    float query[4];
+    for (uint i=0;i<4;++i) query[i]=q[stripe*128+lane+i*32];
+    if (p.flags&1) rms_norm_head128(query,gamma,p.epsilon,lane);
+    const float4 x(query[0],query[1],query[2],query[3]);
+    float peak=-INFINITY,mass=0;
+    float4 moment=0;
+    for (uint start=first;start<last;start+=8) {
+        float scores[8],next=peak;
+        #pragma unroll
+        for (uint j=0;j<8;++j) if (start+j<last) {
+            scores[j]=simd_sum(dot(x,float4(keys[(start+j)*32])))*p.scale;
+            next=max(next,scores[j]);
+        }
+        const float old=mass>0 ? exp(peak-next) : 0;
+        mass*=old;moment*=old;
+        #pragma unroll
+        for (uint j=0;j<8;++j) if (start+j<last) {
+            const float f=exp(scores[j]-next);
+            mass+=f;moment+=f*float4(values[(start+j)*32]);
+        }
+        peak=next;
+    }
+    auto here=parts+sg*CrossPartial;
+    if (!lane) {here[0]=peak;here[1]=mass;}
+    for (uint i=0;i<4;++i) here[2+lane+i*32]=moment[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) return;
+    peak=simd_max(lane<groups ? parts[lane*CrossPartial] : -INFINITY);
+    mass=0;moment=0;
+    for (uint j=0;j<groups;++j) {
+        auto part=parts+j*CrossPartial;
+        const float f=part[1]>0 ? exp(part[0]-peak) : 0;
+        mass+=f*part[1];
+        for (uint i=0;i<4;++i) moment[i]+=f*part[2+lane+i*32];
+    }
+    if (splits>1) {
+        auto dst=output+(stripe*splits+group.z)*CrossPartial;
+        if (!lane) {dst[0]=peak;dst[1]=mass;}
+        for (uint i=0;i<4;++i) dst[2+lane+i*32]=moment[i];
+    } else for (uint i=0;i<4;++i) output[stripe*128+lane+i*32]=mass>0 ? moment[i]/mass : 0;
+}
+
+#define HALF_CROSS(NAME,S,O) \
+kernel void NAME(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]], \
+    device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]], \
+    device const uint* selected [[buffer(S)]],device float* output [[buffer(O)]], \
+    device const float* gamma [[buffer(6)]],constant Dispatch& p [[buffer(7)]], \
+    uint3 group [[threadgroup_position_in_grid]],uint3 grid [[threadgroups_per_grid]],uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]],uint groups [[simdgroups_per_threadgroup]]) { \
+    threadgroup float parts[16*CrossPartial]; \
+    cross_half(q,arena,slots,state,selected,output,gamma,p,group,sg,lane,groups,grid.z,parts); \
+}
+HALF_CROSS(decode_cross_fused_f16,4,5)
+HALF_CROSS(decode_cross_f16,5,4)
 
 kernel void decode_cross_partial(device const float* q [[buffer(0)]],device const uchar* arena [[buffer(1)]],
     device const CacheSlot* slots [[buffer(2)]],device const DecodeState* state [[buffer(3)]],

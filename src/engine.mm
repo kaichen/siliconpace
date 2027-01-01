@@ -142,8 +142,10 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const auto& model_hash=session.model_hash;
         const auto hash_ms=resident ? 0. : session.hash_ms;
         const auto* replay_path=app_env("ANE_REPLAY_ROUTE");
-        const uint32_t dec_batch=c.dec_batch.value_or(!compact && model.d==1280 && model.head==160 &&
-            (type==WeightType::q8_0 || type==WeightType::q3_k) ? 24 : 16);
+        const bool full=model.d==1280 && model.head==160;
+        const uint32_t dec_batch=c.dec_batch.value_or(compact ? 16 :
+            full && (type==WeightType::q8_0 || type==WeightType::q3_k) ? 24 :
+            type==WeightType::q8_0 || type==WeightType::q4_0 ? 28 : 16);
         const uint32_t requested_limit=bounded ? c.nano_arena : compact ? 1u : std::min(dec_batch,requested_adaptive ? 64u : 32u);
         const uint32_t requested_enc=std::min({c.enc_batch,requested_limit,bounded ? 4u : 16u});
 
@@ -209,14 +211,15 @@ void run_transcription(const RunConfig& c,Session* resident) {
             25'000'000 : 22'000'000;
         // A one-slot short request must retain the requested cross-cache precision.
         const auto kv_mode=bounded ? (c.nano_arena==4 ? KvMode::b4 : KvMode::b8) :
-            pipes.default_q8_decode() && requested_limit>1 && !c.bench_families ? KvMode::f16 : KvMode::f32;
+            !compact && !c.materialize_logits && !c.bench_families && model.a==128 ? KvMode::f16 : KvMode::f32;
         Decoder decoder(device,pipes,model,weights,c.materialize_logits,kv_mode,c.materialize_logits);
         const auto cross_frames=adaptive ? AneEncoder::row_bucket : Encoder::time_rows(model.clip*model.rate/model.hop);
         const auto cross_max=decoder.cross_bytes(cross_frames);
         const auto self_max=size_t(model.decoder.size())*std::min(model.max_ctx,model.max_length)*model.kv*4;
         // Adaptive admission uploads directly into free decoder slots. Only
         // the Metal lookahead path keeps a separate encoder pack of cross KV.
-        const auto cross_slots=adaptive || all_prefetched ? batch_limit : batch_limit+enc_limit;
+        // Rounding a nonempty refill up to an encoder pack adds at most enc_limit-1 slots.
+        const auto cross_slots=adaptive || all_prefetched ? batch_limit : batch_limit+enc_limit-1;
         // Size for simultaneous prefill of every slot, including diagnostic
         // logits. The extra MB covers slot tables, token IDs and alignment.
         const size_t prefill_bytes=prompt.size()*(3*model.e+2*model.kv+2*model.u)*sizeof(float);
@@ -237,7 +240,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
         sample_memory("startup");
         const auto startup=milliseconds(start);
         double mel_ms=0,mel_wait_ms=0,enc_ms=0,cross_ms=0,dec_ms=0,export_ms=0,enc_gpu=0,cross_gpu=0,dec_gpu=0;
-        size_t index=0,decisions=0,emissions=0;
+        size_t index=0,decisions=0,emissions=0,retry_splits=0,retry_decisions=0;
         int64_t samples=0;
         uint32_t min_m=UINT32_MAX,max_m=0,min_t=UINT32_MAX,max_t=0;
         size_t gpu_peak=device.gpu.currentAllocatedSize;
@@ -280,7 +283,9 @@ void run_transcription(const RunConfig& c,Session* resident) {
             const bool concurrent=c.ane==AneMode::concurrent || adaptive;
             const auto max_frames=AneEncoder::row_bucket;
             const size_t encoder_bytes=size_t(enc_limit)*22'000'000+16'000'000;
-            const size_t cross_scratch_bytes=size_t(batch_limit)*max_frames*(model.d+3*model.e)*sizeof(float)+256'000;
+            const bool reuse_upload=model.d>=model.e;
+            const size_t cross_width=model.d+(reuse_upload ? 2 : 3)*model.e;
+            const size_t cross_scratch_bytes=size_t(batch_limit)*max_frames*cross_width*sizeof(float)+256'000;
             Arena scratch(device,std::max(encoder_bytes,cross_scratch_bytes));
             std::vector<CrossCache> pool(batch_limit),storage;
             for (uint32_t i=0;i<batch_limit;++i) storage.push_back(decoder.allocate_cross(arena,max_frames));
@@ -510,7 +515,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
                         const auto tick=Clock::now();
                         mel_wait_ms+=milliseconds(copy_tick);
                         counters.stage("cross");
-                        cross_gpu+=decoder.prepare_batch(scratch,rows,targets,arena.storage());
+                        cross_gpu+=decoder.prepare_batch(scratch,rows,targets,arena.storage(),reuse_upload);
                         cross_ms+=milliseconds(tick);gpu_windows.emplace_back(tick,Clock::now());
                         scratch.rewind(0);
                         active+=result.size();largest_batch=std::max(largest_batch,uint32_t(active));
@@ -631,7 +636,14 @@ void run_transcription(const RunConfig& c,Session* resident) {
                 cross_storage.push_back(decoder.allocate_cross(arena,max_frames));
                 idle_cache.push_back(i);
             }
-            struct SlotJob {ChunkSpan span;size_t index;uint32_t cache;};
+            // Retain PCM only while a slot can be retried. Re-encode smaller spans
+            // from the original audio if greedy decoding loops or exhausts its context.
+            // Explicit token limits and reference routes must keep their original stop semantics.
+            const bool recover=kv_mode==KvMode::f16 && !c.max_new_tokens;
+            std::vector<std::vector<int16_t>> retained(cross_slots);
+            std::deque<Pending> retries;
+            int64_t next_output=0;
+            struct SlotJob {ChunkSpan span;uint32_t cache;};
             struct Job {
                 SlotJob job;
                 std::vector<int16_t> pcm;
@@ -639,7 +651,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
             };
             std::vector<SlotJob> slot_jobs(batch_limit);
             std::deque<SlotJob> ready;
-            std::map<size_t,std::pair<ChunkSpan,DecodeResult>> ordered;
+            std::map<int64_t,std::pair<ChunkSpan,DecodeResult>> ordered;
             size_t submitted=0;
             uint32_t active_slots=0;
             double dispatch_overhead=0;
@@ -693,7 +705,8 @@ void run_transcription(const RunConfig& c,Session* resident) {
                         const auto frames=uint32_t(chunk->samples.size()/model.hop);
                         if (!frames) throw std::runtime_error("audio chunk has fewer than 160 samples");
                         const auto count=Encoder::time_rows(frames);
-                        encoded_ready.push_back({{chunk->span,submitted++,0},{rows,count}});
+                        encoded_ready.push_back({{chunk->span,0},{rows,count}});
+                        ++submitted;
                         pcm_digest.append(chunk->samples.data(),chunk->samples.size_bytes());
                         samples=chunk->span.end;
                         min_m=std::min(min_m,frames);max_m=std::max(max_m,frames);
@@ -791,19 +804,29 @@ void run_transcription(const RunConfig& c,Session* resident) {
                 const auto wanted=free.size()>ready.size() ? free.size()-ready.size() : 0;
                 const auto pack_target=((wanted+enc_limit-1)/enc_limit)*enc_limit;
                 std::vector<Job> jobs;
-                while (!eof && jobs.size()<pack_target && !idle_cache.empty() && submitted-index<2*batch_limit) {
-                    auto input=next_chunk();
-                    if (!input) {eof=true;break;}
-                    const auto frames=uint32_t(input->samples.size()/model.hop);
+                while (jobs.size()<pack_target && !idle_cache.empty()) {
+                    Pending source;
+                    if (!retries.empty()) {
+                        source=std::move(retries.front());
+                        retries.pop_front();
+                    } else {
+                        if (eof || submitted-index>=2*batch_limit) break;
+                        auto input=next_chunk();
+                        if (!input) {eof=true;break;}
+                        pcm_digest.append(input->samples.data(),input->samples.size_bytes());
+                        samples=input->span.end;
+                        source={input->span,own_samples(input->samples)};
+                    }
+                    const auto frames=uint32_t(source.pcm.size()/model.hop);
                     if (!frames) throw std::runtime_error("chunk "+std::to_string(submitted)+": fewer than 160 samples");
                     const auto rows=Encoder::time_rows(frames);
-                    pcm_digest.append(input->samples.data(),input->samples.size_bytes());
                     const auto cache=idle_cache.back();
                     idle_cache.pop_back();
                     cross_storage[cache].frames=rows;
-                    jobs.push_back({{input->span,submitted++,cache},
-                                    own_samples(input->samples),frames,rows});
-                    samples=input->span.end;
+                    // Every retry shortens the input. Avoid retrying very short utterances.
+                    cross_storage[cache].retryable=recover && source.pcm.size()>=4*model.rate;
+                    jobs.push_back({{source.span,cache},std::move(source.pcm),frames,rows});
+                    ++submitted;
                     min_m=std::min(min_m,frames);max_m=std::max(max_m,frames);
                     min_t=std::min(min_t,rows);max_t=std::max(max_t,rows);
                 }
@@ -861,6 +884,8 @@ void run_transcription(const RunConfig& c,Session* resident) {
                         scratch.rewind(0);
                     }
                 }
+                for (auto& job:jobs) if (cross_storage[job.job.cache].retryable)
+                    retained[job.job.cache]=std::move(job.pcm);
                 if (c.bench && !jobs.empty() && submitted<=batch_limit*2) {
                     memory.sample();
                     counters.residency(submitted<=batch_limit ? "initial_slot_pool" : "refill",weights.resident_bytes());
@@ -888,14 +913,31 @@ void run_transcription(const RunConfig& c,Session* resident) {
                 --active_slots;
                 gpu_peak=std::max(gpu_peak,device.gpu.currentAllocatedSize);
                 dec_gpu+=decoded.gpu_ms;
-                ordered.emplace(job.index,std::pair{job.span,std::move(decoded)});
+                if (pool[slot].retryable) {
+                    auto audio=std::move(retained[job.cache]);
+                    // Only a model-selected EOS contributes a decision without an emitted ID.
+                    if (decoded.decisions==decoded.ids.size()) {
+                        // Split near the midpoint at a quiet 200 ms window. Reuse the
+                        // normal batch queue, including after input EOF. Hash PCM once.
+                        const auto cut=chunk_length_s2(audio,audio.size()*3/5,audio.size()/5);
+                        const auto mid=job.span.start+int64_t(cut);
+                        retries.push_back({{job.span.start,mid},{audio.begin(),audio.begin()+cut}});
+                        retries.push_back({{mid,job.span.end},{audio.begin()+cut,audio.end()}});
+                        --submitted; // Retire the failed attempt before admitting its children.
+                        ++retry_splits;
+                        retry_decisions+=decoded.decisions;
+                        return;
+                    }
+                }
+                ordered.emplace(job.span.start,std::pair{job.span,std::move(decoded)});
                 for (;;) {
-                    const auto it=ordered.find(index);
+                    const auto it=ordered.find(next_output);
                     if (it==ordered.end()) break;
                     const auto& [span, result]=it->second;
                     out.push(span,tokenizer.detok(result.ids),result.ids);
                     token_digest.append(result.ids.data(),result.ids.size()*sizeof(uint32_t));
                     decisions+=result.decisions;emissions+=result.ids.size();
+                    next_output=span.end;
                     ordered.erase(it);++index;
                 }
                 export_ms+=milliseconds(tick);
@@ -904,7 +946,8 @@ void run_transcription(const RunConfig& c,Session* resident) {
             decoder.run_stream(arena,pool,prompt,c.k_step,c.max_new_tokens,supply,complete);
             dec_ms=milliseconds(stream_start)-mel_wait_ms-enc_ms-cross_ms-export_ms-dispatch_overhead;
             if (!bounded) {encoder_scratch_peak=scratch.peak();encoder_scratch_reserved=scratch.capacity();}
-            if (!ready.empty() || !encoded_ready.empty() || !ordered.empty() || active_slots!=0 || index!=submitted)
+            if (!retries.empty() || !ready.empty() || !encoded_ready.empty() || !ordered.empty() ||
+                active_slots!=0 || index!=submitted || next_output!=samples)
                 throw std::runtime_error("unfinished decoder output ordering");
         } else while (auto chunk=next_chunk()) {
             @autoreleasepool {
@@ -1017,6 +1060,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
         for (size_t i=0;i<prompt.size();++i) json<<(i?",":"")<<prompt[i];
         json<<"],\"chunks\":"<<index<<",\"mel_frames_min\":"<<min_m<<",\"mel_frames_max\":"<<max_m
             <<",\"encoder_frames_min\":"<<min_t<<",\"encoder_frames_max\":"<<max_t
+            <<",\"retry_splits\":"<<retry_splits<<",\"retry_decisions\":"<<retry_decisions
             <<",\"emitted_tokens\":"<<emissions<<",\"decisions\":"<<decisions
             <<",\"token_ids_u32le_sha256\":"<<json_string(token_digest.finish())
             <<",\"requested_enc_batch\":"<<c.enc_batch<<",\"requested_dec_batch\":"<<dec_batch

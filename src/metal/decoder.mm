@@ -8,6 +8,18 @@
 #include <stdexcept>
 
 namespace flash {
+namespace {
+// Check complete token cycles only at a wave boundary. Never edit generated IDs.
+bool looping(std::span<const uint32_t> ids) {
+    for (size_t period=1;period<=12;++period) {
+        const size_t n=std::max<size_t>(24,8*period);
+        if (ids.size()<n) break;
+        const auto tail=ids.last(n);
+        if (std::equal(tail.begin()+period,tail.end(),tail.begin())) return true;
+    }
+    return false;
+}
+}
 Decoder::Decoder(const Device& d,const Pipelines& p,const Cohere& m,const Weights& w,
                  bool materialize_logits,KvMode mode,bool disable_fast_decode)
     : device_(d),pipes_(p),m_(m),w_(w),materialize_logits_(materialize_logits),
@@ -91,7 +103,7 @@ double Decoder::prepare(Arena& arena,Buffer encoded,const CrossCache& cache) con
     return cmd.finish();
 }
 double Decoder::prepare_batch(Arena& scratch,Buffer encoded,std::span<const CrossCache* const> caches,
-                              Buffer persistent) const {
+                              Buffer persistent,bool reuse_encoded) const {
     const auto count=uint32_t(caches.size());
     if (!count) return 0;
     auto row_table=scratch.take(size_t(count)*sizeof(uint32_t));
@@ -110,7 +122,11 @@ double Decoder::prepare_batch(Arena& scratch,Buffer encoded,std::span<const Cros
         }
     }
     auto bridge=scratch.floats(size_t(rows)*m_.e);
-    auto key=scratch.floats(size_t(rows)*m_.e),value=scratch.floats(size_t(rows)*m_.e);
+    // The hybrid upload is dead after the bridge dispatch. Its storage
+    // can hold the projected keys while the bridge feeds all layers.
+    const size_t elements=size_t(rows)*m_.e;
+    auto key=reuse_encoded ? encoded.sub(0,elements*sizeof(float)) : scratch.floats(elements);
+    auto value=scratch.floats(elements);
     Commands cmd(device_,pipes_);
     linear(cmd,w_,encoded,m_.bridge,bridge,rows);
     Dispatch p{};
@@ -235,11 +251,15 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
     const bool full=!bounded && m_.d==1280 && m_.a==128 && m_.q_heads==2*m_.kv_heads;
     const bool production=(batch>1 || mode_==KvMode::f16) && pipes_.full_production();
     const bool paired_self=full && full_paired_self(production) && !disable_fast_decode_;
-    const auto cross_splits=full && !disable_fast_decode_ ? full_cross_splits(production) : 1;
+    const auto cross_splits=mode_!=KvMode::f16 && full && !disable_fast_decode_ ? full_cross_splits(production) : 1;
     const bool cross_exact=cross_splits==2 && full_cross_exact();
     const bool fused_cross=cross_splits==2 && !cross_exact && pipes_.full_decode()==FullDecodeRoute::split &&
         m_.decoder.front().ff.down.tensor->type==WeightType::q8_0;
-    const uint32_t cross_partials=cross_exact ? 4 : cross_splits;
+    // Short Full requests benefit from distributing each head across four groups.
+    const bool half_cross=mode_==KvMode::f16;
+    const bool split_half=half_cross && full && !disable_fast_decode_ && batch<=4;
+    const auto cross_threads=half_cross ? pipes_.get("decode_cross_fused_f16").maxTotalThreadsPerThreadgroup : 128u;
+    const uint32_t cross_partials=split_half || cross_exact ? 4 : cross_splits;
     struct Work {Buffer x,h,q,k,v,gate,up,head,cross_partial;};
     auto work_for=[&](uint32_t rows,uint32_t slots) {
         arena.category(ArenaUse::decode);
@@ -247,7 +267,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
                     arena.floats(size_t(rows)*m_.kv),arena.floats(size_t(rows)*m_.kv),
                     arena.floats(size_t(rows)*m_.u),arena.floats(size_t(rows)*m_.u),
                     arena.take(size_t(slots)*(materialize ? m_.vocab*4 : (m_.vocab+31)/32*sizeof(HeadItem))),
-                    cross_splits>1 && !fused_cross && rows==slots ? arena.floats(size_t(rows)*m_.q_heads*cross_partials*FullCrossPartialFloats) : Buffer{}};
+                    cross_partials>1 && !fused_cross && rows==slots ? arena.floats(size_t(rows)*m_.q_heads*cross_partials*FullCrossPartialFloats) : Buffer{}};
     };
 
     auto step=[&](Commands& cmd,const Work& scratch,uint32_t slots,bool prefill) {
@@ -334,9 +354,16 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             p.flags=fuse_cq ? 1u : 0u;
             if (bounded) cmd.groups(mode_==KvMode::b4 ? "dec_attn_cross_q8" : "dec_attn_cross_q4",
                 {q,memory,descriptors,states,h,selection,page_table},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
-            else if (!prefill && fused)
+            else if (!prefill && split_half) {
+                cmd.groups("decode_cross_fused_f16",{q,memory,descriptors,states,selection,cross_partial,w_.bind(l.cq_norm)},
+                           MTLSizeMake(m_.q_heads,rows,cross_partials),cross_threads>=256 ? 256 : 128,&p,sizeof(p));
+                p.extent=cross_partials;
+                cmd.groups("decode_cross_merge",{cross_partial,h},MTLSizeMake(m_.q_heads,rows,1),32,&p,sizeof(p));
+            } else if (!prefill && (fused || mode_==KvMode::f16))
                 cmd.groups(mode_==KvMode::f16 ? "decode_cross_fused_f16" : "decode_cross_fused",
-                           {q,memory,descriptors,states,selection,h,w_.bind(l.cq_norm)},MTLSizeMake(m_.q_heads,rows,1),128,&p,sizeof(p));
+                           {q,memory,descriptors,states,selection,h,w_.bind(l.cq_norm)},MTLSizeMake(m_.q_heads,rows,1),
+                           half_cross && rows<=4 && cross_threads>=512 ? 512 :
+                           half_cross && cmd.adaptive() && cross_threads>=256 ? 256 : 128,&p,sizeof(p));
             else if (!prefill && cross_splits>1) {
                 p.flags=0;
                 p.extent=cross_splits;
@@ -415,7 +442,7 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
         if (!admissions.empty()) {
             const auto& trace=admissions[slot];
             decision_trace_<<"{\"admission\":"<<trace.index<<",\"tokens\":"<<done.emitted
-                           <<",\"decisions\":"<<done.decisions<<",\"end\":\""<<(done.stopped==1?"eos":"limit")
+                           <<",\"decisions\":"<<done.decisions<<",\"end\":\""<<(done.stopped==1?"eos":done.stopped==2?"limit":"repeat")
                            <<"\",\"decoder_position\":"<<done.position<<",\"encoder_rows\":"<<cross[slot].frames
                            <<",\"cross_kv_bytes\":"<<cross_bytes(cross[slot].frames)
                            <<",\"refill_us\":"<<trace.refill_us
@@ -539,7 +566,11 @@ void Decoder::run_stream(Arena& arena,std::span<CrossCache> cross,std::span<cons
             }
             // Complete at this wave boundary before asking the provider to refill.
             for (const auto slot:active) {
-                if (!state[slot].stopped) continue;
+                if (!state[slot].stopped) {
+                    if (!cross[slot].retryable) continue;
+                    const auto* ids=static_cast<const uint32_t*>(output.contents())+size_t(slot)*limit;
+                    if (!looping({ids,state[slot].emitted})) continue;
+                }
                 publish_slot(slot);
             }
         }

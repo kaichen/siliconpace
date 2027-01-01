@@ -169,7 +169,9 @@ void quant_routes(const Device& device,const std::filesystem::path& cache,const 
         CHECK(used("low_head_")==(!mixed && n<=4));
         if (mixed && n==1) CHECK(used("decode_gemv_q5_k") && used("head_tile_max_q6_k"));
         if (n>4) {
-            CHECK(used(projection_name(n<=8 ? "dec_mma8_" : "dec_mma_",type))==(model.d==1280));
+            const bool direct=n<=8 && type==WeightType::q4_0 && pipes.direct_lane_ok() && direct_dec8_enabled();
+            const auto kernel=direct ? "dec_mma8_direct_" : n<=8 ? "dec_mma8_" : "dec_mma_";
+            CHECK(used(projection_name(kernel,type))==(model.d==1280));
             CHECK(used(projection_name("dec_gate2_",type))==(model.d==1280));
             if (model.d==768) CHECK(used("decode_cross_128"));
             CHECK(used("decode_self_pair"));
@@ -400,7 +402,8 @@ int main(int argc,char** argv) {
                 const auto json=counts.json();
                 CHECK((json.find("low_gate_q8_0")!=std::string::npos)==(n<=4));
                 CHECK((json.find("dec_gate2_q8_0")!=std::string::npos)==(n>4));
-                CHECK((json.find("decode_down8_q8_0")!=std::string::npos)==(n>4));
+                CHECK((json.find("decode_down8_q8_0")!=std::string::npos)==(n>4 && n<=24));
+                CHECK((json.find("scale_swiglu_rows")!=std::string::npos)==(n>24));
                 CHECK((json.find("dec_mma8")!=std::string::npos)==(n>4 && n<=8));
                 CHECK((json.find("dec_mma_q8_0")!=std::string::npos)==(n>8));
                 CHECK(json.find("decode_cross_128")!=std::string::npos);

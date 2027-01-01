@@ -775,6 +775,11 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
     p.flags=0;
     half.groups("decode_cross_f16",{q,packed,half_map,state,reference,selected,q_gamma},grid,128,&p,sizeof(p));
     half.groups("decode_cross_fused_f16",{q,packed,half_map,state,selected,result,q_gamma},grid,128,&p,sizeof(p));
+    auto merged=d.shared(q.bytes);
+    p.extent=4;
+    half.groups("decode_cross_fused_f16",{q,packed,half_map,state,selected,partial,q_gamma},
+                MTLSizeMake(heads,rows,p.extent),256,&p,sizeof(p));
+    half.groups("decode_cross_merge",{partial,merged},grid,32,&p,sizeof(p));
     half.finish();
     for (uint32_t row=0;row<rows;++row) for (uint32_t h=0;h<heads;++h) {
         const auto slot=order[row/prompt],idx=(row*heads+h)*width;
@@ -785,14 +790,15 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         std::vector<double> scores(frames);
         double peak=-INFINITY;
         for (uint32_t t=0;t<frames;++t) {
-            const auto off=(t*heads+h)*width,src=starts[slot]*heads*width+off;
+            const auto off=(h*frames+t)*width,src=((starts[slot]+t)*heads+h)*width;
             double ss=0;
             for (uint32_t i=0;i<width;++i) ss+=double(raw[src+i])*raw[src+i];
             const double scale=1/std::sqrt(ss/width+p.epsilon);
             for (uint32_t i=0;i<width;++i) {
-                near(float(k[off+i]),float(raw[src+i]*scale),.001f);
-                near(float(value[off+i]),float(_Float16(values[src+i])),0);
-                scores[t]+=double(query[idx+i])*double(k[off+i]);
+                const auto dst=off+(i%32)*4+i/32;
+                near(float(k[dst]),float(raw[src+i]*scale),.001f);
+                near(float(value[dst]),float(_Float16(values[src+i])),0);
+                scores[t]+=double(query[idx+i])*double(k[dst]);
             }
             scores[t]*=p.scale;
             peak=std::max(peak,scores[t]);
@@ -801,9 +807,9 @@ void full_decode_attention(const Device& d,const Pipelines& pipes) {
         for (auto& a:scores) {a=std::exp(a-peak);mass+=a;}
         for (uint32_t i=0;i<width;++i) {
             double sum=0;
-            for (uint32_t t=0;t<frames;++t) sum+=scores[t]*double(value[(t*heads+h)*width+i]);
+            for (uint32_t t=0;t<frames;++t) sum+=scores[t]*double(value[(h*frames+t)*width+(i%32)*4+i/32]);
             const float expected=mass ? float(sum/mass) : 0;
-            for (auto buf:{reference,result}) near(static_cast<float*>(buf.contents())[idx+i],expected,1e-5f);
+            for (auto buf:{reference,result,merged}) near(static_cast<float*>(buf.contents())[idx+i],expected,1e-5f);
         }
     }
     // Verify fused Cross-Q RMS (p.flags = 1) matches standalone rms + unfused attention bit-for-bit
@@ -915,6 +921,27 @@ void direct_and_nan_poison(const Device& d,const Pipelines& pipes) {
             near(gf[i],rf[i],1e-3f);
         }
         for (size_t i=0;i<canary_elems;++i) CHECK(gp[size_t(rows)*out+i]==canary);
+    }
+    // Direct Q4 reads both nibbles from each 18-byte block, including a partial row tile.
+    {
+        Dispatch p{};
+        p.rows=7;p.in_width=in;p.out_width=out;p.weight_stride=row_bytes(WeightType::q4_0,in);
+        auto packed=d.shared(p.weight_stride*out);
+        auto* bytes=static_cast<uint8_t*>(packed.contents());
+        for (size_t i=0;i<packed.bytes;i+=18) {
+            const _Float16 scale=0.01f*(1+i%7);
+            std::memcpy(bytes+i,&scale,2);
+            for (size_t j=2;j<18;++j) bytes[i+j]=uint8_t(i*13+j*37);
+        }
+        std::vector<float> input(p.rows*in);
+        for (size_t i=0;i<input.size();++i) input[i]=float(int(i%37)-18)*0.25f;
+        auto x=copy(d,input),ref=d.shared(p.rows*out*4),got=d.shared(ref.bytes);
+        Commands cmd(d,pipes);
+        cmd.groups("dec_mma8_q4_0",{x,packed,x,x,ref},MTLSizeMake(out/64,1,1),128,&p,sizeof(p));
+        cmd.groups("dec_mma8_direct_q4_0",{x,packed,x,x,got},MTLSizeMake(out/64,1,1),128,&p,sizeof(p));
+        cmd.finish();
+        for (size_t i=0;i<p.rows*out;++i)
+            near(static_cast<float*>(got.contents())[i],static_cast<float*>(ref.contents())[i],1e-3f);
     }
     // Verify dense(..., fast_decode=true) routes to dec_mma8_direct_q8_0 iff lane probe succeeded
     // and neither direct override env var disables it.

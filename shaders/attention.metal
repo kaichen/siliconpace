@@ -143,7 +143,6 @@ kernel void NAME(device const float* q [[buffer(0)]],device const uchar* arena [
 }
 BATCH_ATTENTION(decode_self_gqa,half,false)
 BATCH_ATTENTION(decode_cross,float,true)
-BATCH_ATTENTION(decode_cross_f16,half,true)
 
 kernel void cross_scatter(device const float* raw_key [[buffer(0)]],device const float* raw_value [[buffer(1)]],
     device const float* gamma [[buffer(2)]],device uchar* output [[buffer(3)]],
@@ -153,7 +152,8 @@ kernel void cross_scatter(device const float* raw_key [[buffer(0)]],device const
     const uint row=group/p.heads,head=group%p.heads;
     uint slot=0;
     while (slot+1<p.rows && row>=row_start[slot+1]) ++slot;
-    const uint offset=((row-row_start[slot])*p.heads+head)*p.head_dim;
+    const uint frame=row-row_start[slot];
+    const uint offset=(p.flags ? head*slots[slot].frames+frame : frame*p.heads+head)*p.head_dim;
     auto key=output+slots[slot].cross_key;
     auto value=output+slots[slot].cross_value;
     raw_key+=group*p.head_dim;raw_value+=group*p.head_dim;
@@ -161,8 +161,9 @@ kernel void cross_scatter(device const float* raw_key [[buffer(0)]],device const
     for (uint i=lane;i<p.head_dim;i+=32) {
         const float k=(raw_key[i]*scale)*gamma[i];
         if (p.flags) {
-            reinterpret_cast<device half*>(key)[offset+i]=half(k);
-            reinterpret_cast<device half*>(value)[offset+i]=half(raw_value[i]);
+            const uint dst=offset+lane*4+i/32;
+            reinterpret_cast<device half*>(key)[dst]=half(k);
+            reinterpret_cast<device half*>(value)[dst]=half(raw_value[i]);
         } else {
             reinterpret_cast<device float*>(key)[offset+i]=k;
             reinterpret_cast<device float*>(value)[offset+i]=raw_value[i];

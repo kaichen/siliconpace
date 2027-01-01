@@ -50,11 +50,35 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
                         "--dec-batch", str(requested), "--enc-batch", "16"], check=True)
         run = json.loads((dest / "run.json").read_text())
         assert run["requested_dec_batch"] == requested
+        assert run["precision"].endswith("cross-f16-self-f16") and run["retry_splits"] == 0
         assert run["effective_dec_batch"] == run["effective_enc_batch"] == run["chunks"] == 1
         assert run["pcm_sha256"] == hashlib.sha256(data).hexdigest() and run["pcm_samples"] == len(data)//2
         assert run["memory_bytes"]["arena_reserved"] == 48_000_000
         assert run["memory_bytes"]["encoder_scratch_reserved"] == 38_000_000
         assert (dest / "segments.jsonl").read_bytes() == (dirs[0] / "segments.jsonl").read_bytes()
+    # This real clip loops even with FP32 cross KV. Exercise retries after EOF
+    # with only one available decoder slot and verify the original sample clock.
+    long_audio = root / "data/zh_75m.wav"
+    if long_audio.exists():
+        with wave.open(str(long_audio), "rb") as wav:
+            wav.setpos(48_755_200)
+            source = wav.readframes(505_600)
+        looping = Path(path) / "loop.wav"
+        with wave.open(str(looping), "wb") as wav:
+            wav.setparams(params)
+            wav.writeframes(source)
+        dest = Path(path) / "recovered"
+        subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(looping),
+                        "-l", "zh", "--output-dir", str(dest), "--profile", "throughput", "--dec-batch", "1"],
+                       check=True)
+        run = json.loads((dest / "run.json").read_text())
+        parts = [json.loads(line) for line in (dest / "segments.jsonl").read_text().splitlines()]
+        assert run["pcm_sha256"] == hashlib.sha256(source).hexdigest()
+        assert run["retry_decisions"] > 0 and run["retry_splits"] == len(parts) - 1
+        assert run["decisions"] - run["emitted_tokens"] == run["chunks"] == len(parts)
+        assert parts[0]["start_sample"] == 0 and parts[-1]["end_sample"] == len(source) // 2
+        assert all(a["end_sample"] == b["start_sample"] for a, b in zip(parts, parts[1:]))
+        assert all(p["text"] and not re.search(r"(.{1,16}?)\1{9,}", p["text"]) for p in parts)
     full = root / "models/cohere-transcribe-2-q8_0.gguf"
     if full.exists():
         dest = Path(path) / "adaptive"
@@ -80,6 +104,7 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
         run = json.loads((dest / "run.json").read_text())
         assert run["pcm_sha256"] == hashlib.sha256(original_pcm).hexdigest()
         assert run["pcm_samples"] == len(original_pcm)//2
+        assert run["retry_splits"] == 0 and run["decisions"] == run["emitted_tokens"]
         assert 2 < run["chunks"] < 16 and run["effective_dec_batch"] == min(run["chunks"], requested)
     assert (dest / "segments.jsonl").read_bytes() == (Path(path) / "stream-2" / "segments.jsonl").read_bytes()
     original_batch = manifest["requested_enc_batch"]

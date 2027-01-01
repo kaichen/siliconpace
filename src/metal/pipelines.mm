@@ -53,7 +53,7 @@ std::string_view down_variant() {
 constexpr std::string_view functions[]={LOW_NAMES(q8_0),LOW_NAMES(q4_0),LOW_NAMES(q3_k),LOW_NAMES(q4_k),
     "gemm_f32","gemm_f16","gemm_q8_0","gemm_q4_0","gemm_q4_k","gemm_q3_k","gemm_q5_k","gemm_q6_k","gemv","gemv_batch",
     "enc_m1_direct_f16","enc_rms_packed","enc_gate_packed_q8_0",
-    "dec_mma8_direct_q8_0","probe_simd_lane_map",
+    "dec_mma8_direct_q8_0","dec_mma8_direct_q4_0","probe_simd_lane_map",
     "gate_up_swiglu","rms_rows","qk_norm_rope","sub_conv3_s2","sub_dw3_s2","sub_pw1_silu","sub_s2_strip",
     "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","cross_pack",
     "embed_rows","kv_append","lm_head_partial","argmax_advance","slot_init",
@@ -128,7 +128,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
                  (type==WeightType::q4_0 || type==WeightType::q4_k)) full_decode_=FullDecodeRoute::split;
         else if (route=="mma") full_decode_=FullDecodeRoute::mma;
         else if (route=="mma-tail") full_decode_=FullDecodeRoute::tail;
-        // Explicit experiment routes keep the FP32 control cache.
+        // Reserve the 64-row down kernel for the default Full Q8 route.
         default_q8_decode_=full_production_ && type==WeightType::q8_0 && !diagnostic_logits &&
             full_decode_==FullDecodeRoute::split && route.empty() && experiment("FULL_CROSS_SPLIT").empty() &&
             model->a==128 && model->q_heads==2*model->kv_heads &&
@@ -189,8 +189,9 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
     auto needed=[&](std::string_view name) {
         if (!model) return true;
         if (name.starts_with("low_") && !low_decode_) return false;
-        if (name=="decode_cross_f16" || name=="decode_cross_fused_f16" || name=="decode_down64_q8_0")
-            return default_q8_decode_;
+        if (name=="decode_cross_f16" || name=="decode_cross_fused_f16") return throughput && !nano_slots && !diagnostic_logits;
+        if (name=="decode_down64_q8_0") return default_q8_decode_;
+        if (name=="scale_swiglu_rows") return throughput && !nano_slots;
         if (nano_mma_ && name=="decode_down8_q8_0") return active_types[size_t(WeightType::q8_0)];
         if (name=="decode_cross_fused" && full_model_ && low_decode_ && model->emb.tensor->type==WeightType::q4_0)
             return true;
@@ -198,6 +199,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
             return full_decode_==FullDecodeRoute::split && active_types[size_t(WeightType::q8_0)];
         if (name=="enc_rms_packed" || name=="enc_gate_packed_q8_0")
             return full_model_ && active_types[size_t(WeightType::q8_0)];
+        if (name=="dec_mma8_direct_q4_0") return full_decode_!=FullDecodeRoute::control && active_types[size_t(WeightType::q4_0)];
         if (name=="dec_mma8_direct_q8_0")
             return active_types[size_t(WeightType::q8_0)] && (nano_slots || nano_mma_ || full_decode_!=FullDecodeRoute::control);
         if (name=="enc_attn_pack_96" || name=="enc_attn_mma_packed_96") return nano_throughput_;
@@ -212,7 +214,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
         if (name=="decode_cross_partial_exact") return full_model_ && full_cross_exact();
         if (name=="decode_cross_partial") return full_model_ && !full_cross_exact() && full_cross_splits(full_production_)>1;
         if (name=="decode_cross_merge")
-            return full_model_ && full_cross_splits(full_production_)>1;
+            return full_model_ && ((throughput && !diagnostic_logits) || full_cross_splits(full_production_)>1);
         if (name=="decode_cross_128") return low_decode_ && (!full_model_ || full_cross_splits(false)==1);
         if (name=="decode_self_pair") return low_decode_ || (full_model_ && full_paired_self(full_production_));
         if (name.starts_with("head_tile_mma8_") && full_decode_!=FullDecodeRoute::head8) return false;
@@ -223,7 +225,7 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
             if (name.starts_with(legacy)) return false;
         constexpr std::string_view standalone[]={"sub_conv3_s2","sub_pw1_silu","conv_glu_tile","flash_enc_tile",
             "conv_glu_dw_silu","flash_enc","flash_cross","flash_self_gqa","embed_rows","kv_append","lm_head_partial",
-            "argmax_advance","slot_init","gemv_batch","qk_norm_rope","scale_swiglu_rows"};
+            "argmax_advance","slot_init","gemv_batch","qk_norm_rope"};
         if (std::ranges::find(standalone,name)!=std::end(standalone)) return false;
         if ((name.ends_with("attn_160") && model->head!=160) || (name=="enc_attn_96" && model->head!=96)) return false;
         if (!nano_slots && (name.starts_with("dec_rope_page_") || name.starts_with("dec_attn_") ||
@@ -499,8 +501,9 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
             return;
         }
         const uint32_t tile=rows<=8 ? 8 : 16;
-        specialized=(tile==8 && type==WeightType::q8_0 && direct_dec8_enabled() && cmd.direct_lane_ok())
-            ? std::string("dec_mma8_direct_q8_0")
+        const bool direct=type==WeightType::q8_0 || (type==WeightType::q4_0 && cmd.full_model());
+        specialized=(tile==8 && direct && direct_dec8_enabled() && cmd.direct_lane_ok())
+            ? projection_name("dec_mma8_direct_",type)
             : projection_name(tile==8 ? "dec_mma8_" : "dec_mma_",type);
         const auto grid=MTLSizeMake((out+63)/64,(rows+tile-1)/tile,1);
         if (tile==8) cmd.groups(specialized,{x,w,b,residual,y},grid,128,&p,sizeof(p));
@@ -592,7 +595,8 @@ void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
     const bool small=batch && rows<=32;
     const bool tiled=rows>=32 && width%32==0 && (!batch || rows>32);
     const bool decoder_tile=fast_decode && rows>=3 && width%32==0 &&
-        (rows<=16 || (cmd.nano_throughput() && rows<=32) || (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
+        (rows<=16 || (rows<=32 && (cmd.nano_throughput() || type==WeightType::q4_0 || type==WeightType::q8_0)) ||
+         (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
     if ((half || decoder_tile || tiled || (small && width%128==0)) && type==ff.up.tensor->type) {
         Dispatch p{};
         p.rows=rows;p.in_width=width;p.out_width=ff.gate.rows;
@@ -621,6 +625,15 @@ void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
         const uint32_t flags=(ff.down_bias ? 1u : 0u)|2;
         dense_scaled_swiglu(cmd,packed,row_scales,weights.bind(ff.down),weights.bind(ff.down_bias),x,x,
                             rows,uint32_t(ff.down.tensor->shape[0]),ff.down.rows,ff.down.tensor->type,flags,scale);
+    } else if (fast_decode && rows>24 && rows<=(cmd.adaptive() ? 64u : 32u) &&
+               ff.gate.rows==3072 && width==1024 &&
+               (cmd.nano_throughput() || cmd.full_model()) &&
+               (ff.down.tensor->type==WeightType::q8_0 || ff.down.tensor->type==WeightType::q4_0)) {
+        // A 32-row MMA tile amortizes packing only above 24 rows.
+        // Gate/up is complete. Reuse up for packed activations and h for row scales.
+        pack_swiglu(cmd,gate,up,h,rows,ff.gate.rows);
+        dense_scaled_swiglu(cmd,up,h,weights.bind(ff.down),weights.bind(ff.down_bias),x,x,
+                            rows,ff.gate.rows,width,ff.down.tensor->type,ff.down_bias ? 3u : 2u,scale);
     } else {
         linear(cmd,weights,gate,ff.down,x,rows,ff.down_bias,x,scale,0,batch,true,fast_decode);
     }
