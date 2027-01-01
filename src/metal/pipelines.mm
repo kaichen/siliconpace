@@ -143,6 +143,9 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
     // The OS build identifies the runtime shader compiler. Shader hash includes ABI and all functions.
     std::string key=std::string(shader_revision)+"-"+std::to_string(device.gpu.registryID)+"-"+
         std::to_string(version.majorVersion)+"."+std::to_string(version.minorVersion)+"."+std::to_string(version.patchVersion);
+    // Opening an archive scans even unused functions. Keep other model
+    // families and the all-kernel diagnostics out of the hot launch path.
+    if (model) key+="-"+std::to_string(model->d)+"-"+type_name(model->encoder.front().ff1.gate.tensor->type);
     std::string build=os.UTF8String;
     for (auto& c:build) if (!std::isalnum(static_cast<unsigned char>(c))) c='_';
 

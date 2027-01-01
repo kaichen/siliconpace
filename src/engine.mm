@@ -85,8 +85,9 @@ struct MetalAssets {
     Device device;
     Pipelines pipelines;
     Weights weights;
-    MetalAssets(const RunConfig& c,const Cohere& model)
-        : pipelines(device,c.shader_cache,&model,c.nano_arena,c.materialize_logits,c.profile=="throughput"),
+    MetalAssets(const RunConfig& c,const Cohere& model,Device ready={})
+        : device(std::move(ready)),
+          pipelines(device,c.shader_cache,&model,c.nano_arena,c.materialize_logits,c.profile=="throughput"),
           weights(device,model.gguf) {}
 };
 
@@ -111,6 +112,12 @@ struct Session {
 void run_transcription(const RunConfig& c,Session* resident) {
     @autoreleasepool {
         const auto start=Clock::now();
+        // Device discovery is independent of GGUF validation and audio I/O.
+        // The future joins on early exits. Workers already own a device.
+        std::future<Device> opening;
+        if (!resident) opening=std::async(std::launch::async,[] {
+            @autoreleasepool {return Device{};}
+        });
         Writers out(c.output,c.source,c.segments,c.bench);
         Memory memory;
         std::vector<std::pair<std::string_view,uint64_t>> footprint_peak_stages;
@@ -197,7 +204,7 @@ void run_transcription(const RunConfig& c,Session* resident) {
         const auto shader_start=Clock::now();
         const auto pace_mode=c.pace=="eco" ? SP_PACE_ECO : c.pace=="max" ? SP_PACE_MAX : SP_PACE_BALANCED;
         AnePacing pacing(pace_mode,adaptive,reused_ane);
-        if (!session.metal) session.metal.emplace(c,model);
+        if (!resident) session.metal.emplace(c,model,opening.get());
         const auto& device=session.metal->device;
         const auto pipes=session.metal->pipelines.for_request(pacing);
         if (c.bench) sample_memory("pipelines");
@@ -1048,6 +1055,8 @@ void run_transcription(const RunConfig& c,Session* resident) {
             <<",\"resident\":"<<(resident?"true":"false")
             <<",\"shader_revision\":"<<json_string(Pipelines::revision())
             <<",\"shader_archive_hits\":"<<pipes.hits()
+            <<",\"shader_pipeline_count\":"<<pipes.size()
+            <<",\"shader_precompiled\":"<<(pipes.precompiled()?"true":"false")
             <<",\"backend\":"<<json_string(ane_jobs ? "Metal+CoreML" : "Metal")<<",\"ane\":"<<(ane_jobs?"true":"false")
             <<",\"align\":\"none\",\"profile\":"<<json_string(c.profile)<<",\"chunker\":"<<json_string(c.chunker)
             <<",\"nano_arena_slots\":"<<c.nano_arena<<",\"materialize_logits\":"<<(c.materialize_logits?"true":"false")

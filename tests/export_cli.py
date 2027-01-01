@@ -43,12 +43,15 @@ with tempfile.TemporaryDirectory(prefix="pacetranscribe-export-") as path:
         assert all(re.fullmatch(r"[a-z0-9_]+", name) for name in kernels)
         assert manifest["digest_cache_hits"] == dict.fromkeys(("model", "engine"), dest.name == "off")
     # One physical slot, independent of the requested throughput window.
+    cache = Path(path) / "shaders"
     for requested in (1, 32):
         dest = Path(path) / f"throughput-{requested}"
         subprocess.run([str(binary), "transcribe", "--model", str(model), "--input", str(clip),
                         "-l", "zh", "--output-dir", str(dest), "--segments", "--profile", "throughput",
-                        "--dec-batch", str(requested), "--enc-batch", "16"], check=True)
+                        "--dec-batch", str(requested), "--enc-batch", "16", "--shader-cache", str(cache)], check=True)
         run = json.loads((dest / "run.json").read_text())
+        assert run["shader_pipeline_count"] > 0
+        assert run["shader_archive_hits"] == (0 if requested == 1 else run["shader_pipeline_count"])
         assert run["requested_dec_batch"] == requested
         assert run["precision"].endswith("cross-f16-self-f16") and run["retry_splits"] == 0
         assert run["effective_dec_batch"] == run["effective_enc_batch"] == run["chunks"] == 1

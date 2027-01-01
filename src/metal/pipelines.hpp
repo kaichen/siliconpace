@@ -19,6 +19,7 @@ public:
     bool low_decode() const {return low_decode_;}
     bool precompiled() const {return precompiled_;}
     unsigned hits() const { return hits_; }
+    size_t size() const {return types_.size();}
     bool full_model() const {return full_model_;}
     bool full_production() const {return full_production_;}
     bool default_q8_decode() const {return default_q8_decode_;}
