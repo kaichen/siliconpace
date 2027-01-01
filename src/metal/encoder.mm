@@ -74,7 +74,7 @@ double Encoder::run_batch(Arena& arena,std::span<const Input> inputs,Buffer x,si
     arena.rewind(mel_mark);
     std::vector<TileRef> row_refs,attn_refs,conv_refs;
     const bool packed_route=full_packed_attention(pipes_.full_production());
-    const bool packed_attention=m_.head==160 && throughput_ && packed_route;
+    const bool packed_attention=throughput_ && ((m_.head==160 && packed_route) || pipes_.nano_q8());
     const bool mma_attention=packed_attention || (m_.head==160 && !packed_route && full_mma_attention(false));
     const uint32_t attention_tile=mma_attention ? 16 : 8;
     for (uint32_t seq=0;seq<ranges.size();++seq) for(uint32_t row=0;row<ranges[seq].length;++row) {
@@ -138,9 +138,10 @@ double Encoder::run_batch(Arena& arena,std::span<const Input> inputs,Buffer x,si
             const auto tiles=attn_refs.size()*m_.h*3;
             const auto operands=arena.take(tiles*16*m_.head*sizeof(uint16_t));
             const auto scales=arena.floats(tiles);
-            cmd.groups("enc_attn_pack_160",{q,k,v,operands,scales,seqs,attn_table},
+            cmd.groups(m_.head==96 ? "enc_attn_pack_96" : "enc_attn_pack_160",{q,k,v,operands,scales,seqs,attn_table},
                        MTLSizeMake(attn_refs.size(),m_.h,3),128,&p,sizeof(p));
-            cmd.groups(direct_attention_enabled(pipes_.dynamic_caching()) ? "enc_attn_mma_direct_160" : "enc_attn_mma_packed_160",
+            cmd.groups(m_.head==96 ? "enc_attn_mma_packed_96" :
+                       direct_attention_enabled(pipes_.dynamic_caching()) ? "enc_attn_mma_direct_160" : "enc_attn_mma_packed_160",
                        {operands,scales,h,seqs,attn_table},
                        MTLSizeMake(attn_refs.size(),m_.h,1),128,&p,sizeof(p));
             arena.rewind(work);

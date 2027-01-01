@@ -88,10 +88,58 @@ DECODE_FORMAT(q4_k,12)
 inline float4 load_x(device const float* x) { return *reinterpret_cast<device const packed_float4*>(x); }
 inline float4 load_x(threadgroup float* x) { return *reinterpret_cast<threadgroup float4*>(x); }
 
+template<uint Rows,uint Width,typename Input>
+inline void q4_pair(Input input,device const uchar* gate,device const uchar* up,constant Dispatch& p,
+                    uint lane,thread float (&g)[Rows],thread float (&u)[Rows]) {
+    // Each octet covers one block in both matrices. Each lane loads
+    // four bytes once and accumulates both halves independently.
+    const bool upper=lane&4;
+    const auto w=upper ? up : gate;
+    for (uint i=(lane&~4u)*4;i<(Width ? Width : p.in_width);i+=128) {
+        const auto block=w+(i>>5)*18;
+        const auto scale=float(*reinterpret_cast<device const half*>(block));
+        const auto bytes=uchar4(*reinterpret_cast<device const packed_uchar4*>(block+2+(i&15)));
+        const auto lo=scale*(float4(bytes&uchar4(15))-8.0f);
+        const auto hi=scale*(float4(bytes>>4)-8.0f);
+        for (uint j=0;j<Rows;++j) {
+            const auto x=input+j*p.in_width+i;
+            g[j]+=dot(lo,load_x(x));
+            u[j]+=dot(hi,load_x(x+16));
+        }
+    }
+    // Restore the original lane order before the two FP32 reductions.
+    for (uint j=0;j<Rows;++j) {
+        const float other=simd_shuffle_xor(upper ? g[j] : u[j],4);
+        if (upper) g[j]=other;
+        else u[j]=other;
+    }
+}
+
 template<uint F,uint Rows=4,uint Width=0,typename Input>
 inline void qkv_dots(Input input,device const uchar* wq,device const uchar* wk,
     device const uchar* wv,device float* q,device float* k,device float* v,constant Dispatch& p,
     uint2 group,uint simd,uint lane) {
+    if constexpr (F==2 && Width) {
+        const uint first=group.x*16+2*simd;
+        if (first>=p.out_width) return;
+        device const uchar* weights[2];
+        device float* output[2];
+        uint stride[2];
+        for (uint n=0;n<2;++n) {
+            const uint col=min(first+n,p.out_width-1),a=p.origin,b=a+p.extent;
+            const uint c=col<a ? col : col<b ? col-a : col-b;
+            weights[n]=(col<a ? wq : col<b ? wk : wv)+c*p.weight_stride;
+            output[n]=(col<a ? q : col<b ? k : v)+c;
+            stride[n]=col<a ? a : p.extent;
+        }
+        float sums[2][Rows]={};
+        q4_pair<Rows,Width>(input,weights[0],weights[1],p,lane,sums[0],sums[1]);
+        for (uint n=0;n<2 && first+n<p.out_width;++n) for (uint r=0;r<Rows;++r) {
+            const float dot=simd_sum(sums[n][r]);
+            if (!lane) output[n][r*stride[n]]=dot;
+        }
+        return;
+    }
     const uint col=group.x*(Width ? 16 : 4)+simd;
     if (col>=p.out_width) return;
     const uint a=p.origin, g=p.extent;
@@ -124,7 +172,9 @@ inline void gate_dots(Input input,device const uchar* gate,device const uchar* u
     if (col>=p.out_width) return;
     gate+=col*p.weight_stride;up+=col*p.weight_stride;
     float g[Rows]={},u[Rows]={};
-    for (uint i=lane*4;i<(Width ? Width : p.in_width);i+=128) {
+    if constexpr (F==2 && Width) {
+        q4_pair<Rows,Width>(input,gate,up,p,lane,g,u);
+    } else for (uint i=lane*4;i<(Width ? Width : p.in_width);i+=128) {
         const auto wg=weight4<F,(Width!=0)>(gate,i,lane),wu=weight4<F,(Width!=0)>(up,i,lane);
         for (uint j=0;j<Rows;++j) {
             const uint row=first+j;
@@ -165,7 +215,19 @@ inline void head_max_mv(Input input,device const uchar* weights,device HeadItem*
     const uint row0=group.y*Rows,col0=group.x*Tile+sg;
     HeadItem best[Rows];
     for(uint r=0;r<Rows;++r) best[r]={-INFINITY,0xffffffffu,0};
-    for (uint col=col0;col<min((group.x+1)*Tile,p.out_width);col+=Groups) {
+    if constexpr (Format==2 && Width) {
+        const uint end=min((group.x+1)*Tile,p.out_width);
+        for (uint col=col0;col<end;col+=2*Groups) {
+            float a[Rows]={},b[Rows]={};
+            q4_pair<Rows,Width>(input,weights+col*p.weight_stride,
+                weights+min(col+Groups,end-1)*p.weight_stride,p,lane,a,b);
+            for (uint r=0;r<Rows;++r) {
+                const float u=simd_sum(a[r]),v=simd_sum(b[r]);
+                best[r]=choose_head(best[r],{u,col,uint(!isfinite(u))});
+                if (col+Groups<end) best[r]=choose_head(best[r],{v,col+Groups,uint(!isfinite(v))});
+            }
+        }
+    } else for (uint col=col0;col<min((group.x+1)*Tile,p.out_width);col+=Groups) {
         const auto w=weights+uint64_t(col)*p.weight_stride;
         float sum[Rows]={};
         for (uint k=lane*4;k<(Width ? Width : p.in_width);k+=128) {
@@ -269,6 +331,17 @@ inline void cache_norm(device const float* x,device const float* gamma,threadgro
 template<uint F,uint Rows,uint Width,typename Input>
 inline void low_dense(Input x,device const uchar* w,device const float* b,device const float* residual,
                       device float* y,constant Dispatch& p,uint col,uint lane) {
+    if constexpr (F==2) {
+        col*=2;
+        if (col>=p.out_width) return;
+        float sums[2][Rows]={};
+        q4_pair<Rows,Width>(x,w+col*p.weight_stride,w+min(col+1,p.out_width-1)*p.weight_stride,p,lane,sums[0],sums[1]);
+        for (uint n=0;n<2 && col+n<p.out_width;++n) for (uint r=0;r<Rows;++r) {
+            const float sum=simd_sum(sums[n][r]);
+            if (!lane) y[r*p.out_width+col+n]=epilogue(sum,b,residual,p,r,col+n);
+        }
+        return;
+    }
     if (col>=p.out_width) return;
     w+=col*p.weight_stride;
     float sums[Rows]={};
@@ -287,7 +360,6 @@ inline void low_dense(Input x,device const uchar* w,device const float* b,device
     uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]
 #define LOW_NORM \
     if (wave_done(states,selection,p.rows)) return; \
-    threadgroup float h[4096]; \
     cache_norm(x,gamma,h,p,sg,lane);
 #define LOW_ROWS(FN,F,X,W,...) \
     switch (p.rows) { \
@@ -299,20 +371,20 @@ inline void low_dense(Input x,device const uchar* w,device const float* b,device
 #define LOW_FORMAT(NAME,F) \
 kernel void low_qkv_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
     device const uchar* wq [[buffer(2)]],device const uchar* wk [[buffer(3)]],device const uchar* wv [[buffer(4)]], \
-    device float* q [[buffer(5)]],device float* k [[buffer(6)]],device float* v [[buffer(7)]],LOW_ARGS(8,9,10)) { \
+    device float* q [[buffer(5)]],device float* k [[buffer(6)]],device float* v [[buffer(7)]],LOW_ARGS(8,9,10),threadgroup float* h [[threadgroup(0)]]) { \
     LOW_NORM \
     LOW_ROWS(qkv_dots,F,h,1024,wq,wk,wv,q,k,v,p,group,sg,lane) \
 } \
 kernel void low_gate_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
     device const uchar* g [[buffer(2)]],device const uchar* u [[buffer(3)]],device const float* gb [[buffer(4)]], \
-    device const float* ub [[buffer(5)]],device float* y [[buffer(6)]],LOW_ARGS(7,8,9)) { \
+    device const float* ub [[buffer(5)]],device float* y [[buffer(6)]],LOW_ARGS(7,8,9),threadgroup float* h [[threadgroup(0)]]) { \
     LOW_NORM \
     LOW_ROWS(gate_dots,F,h,1024,g,u,gb,ub,y,p,group,sg,lane) \
 } \
 kernel void low_cross_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
-    device const uchar* w [[buffer(2)]],device float* y [[buffer(3)]],LOW_ARGS(4,5,6)) { \
+    device const uchar* w [[buffer(2)]],device float* y [[buffer(3)]],LOW_ARGS(4,5,6),threadgroup float* h [[threadgroup(0)]]) { \
     LOW_NORM \
-    LOW_ROWS(low_dense,F,h,1024,w,nullptr,nullptr,y,p,group.x*16+sg,lane) \
+    LOW_ROWS(low_dense,F,h,1024,w,nullptr,nullptr,y,p,group.x*(F==2 ? 8 : 16)+sg,lane) \
 } \
 kernel void low_dense_##NAME(device const float* x [[buffer(0)]],device const uchar* w [[buffer(1)]], \
     device const float* b [[buffer(2)]],device const float* res [[buffer(3)]],device float* y [[buffer(4)]],LOW_ARGS(5,6,7)) { \
@@ -320,7 +392,7 @@ kernel void low_dense_##NAME(device const float* x [[buffer(0)]],device const uc
     LOW_ROWS(low_dense,F,x,0,w,b,res,y,p,group.x*4+sg,lane) \
 } \
 kernel void low_head_##NAME(device const float* x [[buffer(0)]],device const float* gamma [[buffer(1)]], \
-    device const uchar* w [[buffer(2)]],device HeadItem* partial [[buffer(3)]],LOW_ARGS(4,5,6)) { \
+    device const uchar* w [[buffer(2)]],device HeadItem* partial [[buffer(3)]],LOW_ARGS(4,5,6),threadgroup float* h [[threadgroup(0)]]) { \
     LOW_NORM \
     threadgroup HeadItem scratch[32]; \
     LOW_ROWS(head_max_mv,F,h,1024,w,partial,p,group,sg,lane,scratch) \

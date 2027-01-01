@@ -14,6 +14,7 @@ public:
               uint32_t nano_slots=0,bool diagnostic_logits=false,bool throughput=false,AnePacing* pacing=nullptr);
     id<MTLComputePipelineState> get(std::string_view name) const;
     static std::string_view revision();
+    bool nano_q8() const {return nano_q8_;}
     bool low_decode() const {return low_decode_;}
     unsigned hits() const { return hits_; }
     bool full_model() const {return full_model_;}
@@ -33,7 +34,7 @@ public:
 private:
     std::unordered_map<std::string_view,id<MTLComputePipelineState>> types_;
     unsigned hits_=0;
-    bool low_decode_=false;
+    bool low_decode_=false,nano_q8_=false;
     bool full_model_=false;
     bool full_production_=false,default_q8_decode_=false,dynamic_caching_=false,direct_lane_ok_=false;
     FullDecodeRoute full_decode_=FullDecodeRoute::control;
@@ -43,12 +44,13 @@ class Commands {
 public:
     Commands(const Device& device,const Pipelines& pipes,std::string_view diagnostic_window={});
     void groups(std::string_view kernel,std::initializer_list<Buffer> bufs,
-                MTLSize grid,NSUInteger threads,const void* params=nullptr,size_t bytes=0);
+                MTLSize grid,NSUInteger threads,const void* params=nullptr,size_t bytes=0,size_t shared_bytes=0);
     void threads(std::string_view kernel,std::initializer_list<Buffer> bufs,
                  size_t count,const Dispatch* p=nullptr);
     void commit();
     double wait() const;
     double finish(AnePacing::Stage stage=AnePacing::Stage::cross);
+    bool nano_q8() const {return pipes_.nano_q8();}
     bool adaptive() const {return pipes_.adaptive();}
     bool full_model() const {return pipes_.full_model();}
     bool default_q8_decode() const {return pipes_.default_q8_decode();}

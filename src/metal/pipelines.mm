@@ -62,7 +62,7 @@ constexpr std::string_view functions[]={LOW_NAMES(q8_0),LOW_NAMES(q4_0),
     "head_reduce_advance","head_finish","embed_slots","gather_prompt_tail","cross_scatter",
     "conv_glu_tile","flash_enc_tile","decode_down8_q8_0","decode_down2_q8_0","decode_down64_q8_0","scale_swiglu_rows","enc_pack_down_input",
     "enc_qk_rms_rope","enc_conv9","enc_attn_160","enc_attn_mma_160","enc_attn_mma_packed_160","enc_attn_mma_direct_160","enc_attn_mma_padded_160","enc_attn_pack_160",
-    "enc_attn_96","enc_attn_96_half",
+    "enc_attn_96","enc_attn_96_half","enc_attn_pack_96","enc_attn_mma_packed_96",
     "enc_rope_panel","enc_store_half","enc_copy_rows","enc_conv_panel",
     "cross_pack_kv_q8","cross_pack_kv_q4","dec_rope_page_f16","dec_rope_page_q8",
     "dec_attn_self_f16","dec_attn_self_q8","dec_attn_cross_q8","dec_attn_cross_q4","dec_mv_q4_k",
@@ -171,18 +171,25 @@ Pipelines::Pipelines(const Device& device,std::filesystem::path cache,const Cohe
             for (auto m:{l.q,l.k,l.v,l.out,l.cq,l.co,l.ff.gate,l.ff.up,l.ff.down})
                 low_decode_ &= m.tensor->type==type;
     }
+    nano_q8_=model && low_decode_ && !nano_slots && model->d==768 && model->head==96 &&
+        model->emb.tensor->type==WeightType::q8_0 && model->encoder.front().ff1.gate.tensor->type==WeightType::q8_0;
     auto needed=[&](std::string_view name) {
         if (!model) return true;
         if (name.starts_with("low_"))
             return low_decode_ && name.ends_with(model->emb.tensor->type==WeightType::q8_0 ? "_q8_0" : "_q4_0");
         if (name=="decode_cross_f16" || name=="decode_cross_fused_f16" || name=="decode_down64_q8_0")
             return default_q8_decode_;
+        if (nano_q8_ && (name=="dec_mma8_direct_q8_0" || name=="dec_mma8_q8_0" ||
+            name=="dec_mma_q8_0" || name=="dec_gate2_q8_0" || name=="decode_down8_q8_0")) return true;
+        if (name=="decode_cross_fused" && full_model_ && low_decode_ && model->emb.tensor->type==WeightType::q4_0)
+            return true;
         if (name.starts_with("decode_down") || name=="decode_cross_fused")
             return full_decode_==FullDecodeRoute::split && active_types[size_t(WeightType::q8_0)];
         if (name=="enc_rms_packed" || name=="enc_gate_packed_q8_0")
             return full_model_ && active_types[size_t(WeightType::q8_0)];
         if (name=="dec_mma8_direct_q8_0")
             return active_types[size_t(WeightType::q8_0)] && (nano_slots || full_decode_!=FullDecodeRoute::control);
+        if (name=="enc_attn_pack_96" || name=="enc_attn_mma_packed_96") return nano_q8_;
         if (name=="enc_attn_mma_padded_160") return false;
         if (name=="enc_attn_mma_160") return full_model_ && full_mma_attention(full_production_);
         if (name=="enc_attn_pack_160")
@@ -357,13 +364,14 @@ void bind_arguments(id<MTLComputeCommandEncoder> compute,id<MTLComputePipelineSt
 }
 }
 void Commands::groups(std::string_view name,std::initializer_list<Buffer> args,MTLSize grid,
-                      NSUInteger threads,const void* params,size_t bytes) {
+                      NSUInteger threads,const void* params,size_t bytes,size_t shared_bytes) {
     select_family(name);
     bind_arguments(compute_,pipes_.get(name),args,params,bytes);
     if (auto* counts=Counters::current) {
         const auto groups=uint64_t(grid.width)*grid.height*grid.depth;
         counts->dispatch(name,groups,groups*threads);
     }
+    if (shared_bytes) [compute_ setThreadgroupMemoryLength:shared_bytes atIndex:0];
     [compute_ dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
 }
 void Commands::threads(std::string_view name,std::initializer_list<Buffer> args,size_t count,const Dispatch* p) {
@@ -448,9 +456,9 @@ void dense(Commands& cmd,Buffer x,Buffer w,Buffer b,Buffer residual,Buffer y,
     std::string specialized;
     NSUInteger threads=128;
     // Wide decoder down projections retain FP32 operands. Reuse each Q8 block over the active rows.
-    if (fast_decode && cmd.full_decode()==FullDecodeRoute::split && (flags&8) && type==WeightType::q8_0 &&
-        in==3072 && out==1024) {
-        if (rows==2 || (rows>=20 && rows<=32)) {
+    if (fast_decode && (cmd.full_decode()==FullDecodeRoute::split || cmd.nano_q8()) &&
+        (flags&8) && type==WeightType::q8_0 && in==3072 && out==1024) {
+        if (cmd.nano_q8() || rows==2 || (rows>=20 && rows<=32)) {
             const uint32_t tile=rows==2 ? 2 : 8;
             cmd.groups(rows==2 ? "decode_down2_q8_0" : "decode_down8_q8_0",{x,w,b,residual,y},
                        MTLSizeMake(out/4,(rows+tile-1)/tile,1),128,&p,sizeof(p));
@@ -568,7 +576,7 @@ void feed_forward(Commands& cmd,const Weights& weights,const FeedForward& ff,
     const bool small=batch && rows<=32;
     const bool tiled=rows>=32 && width%32==0 && (!batch || rows>32);
     const bool decoder_tile=fast_decode && rows>=3 && width%32==0 &&
-        (rows<=16 || (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
+        (rows<=16 || (cmd.nano_q8() && rows<=32) || (cmd.adaptive() && type==WeightType::q8_0 && rows<=64));
     if ((half || decoder_tile || tiled || (small && width%128==0)) && type==ff.up.tensor->type) {
         Dispatch p{};
         p.rows=rows;p.in_width=width;p.out_width=ff.gate.rows;

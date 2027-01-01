@@ -157,9 +157,11 @@ void low_projections(const Device& d,const Pipelines& pipes,WeightType type) {
             auto& y=fused ? got : ref;
             auto dispatch=[&](const char* name,std::initializer_list<Buffer> args,uint32_t threads=128) {
                 const bool head=threads==256;
-                const uint32_t tile=head ? 32 : fused && std::string_view(name)!="low_dense_" ? 16 : 4;
+                const bool dense=std::string_view(name)=="low_dense_";
+                const bool paired=fused && type==WeightType::q4_0 && std::string_view(name)!="low_gate_" && !head;
+                const uint32_t tile=head ? 32 : dense && paired ? 8 : fused && !dense ? 16 : 4;
                 cmd.groups(projection_name(name,type),args,MTLSizeMake((p.out_width+tile-1)/tile,1,1),
-                           head ? 256 : tile*32,&p,sizeof(p));
+                           head ? 256 : tile*(paired ? 16 : 32),&p,sizeof(p),fused && !dense ? rows*width*sizeof(float) : 0);
             };
             p.flags=0;p.out_width=p.origin+2*p.extent;
             if (fused) dispatch("low_qkv_",{x,gamma,w,w,w,y[0],y[1],y[2],states,selection});
@@ -317,7 +319,7 @@ void wide_down(const Device& d,const Pipelines& p) {
         input[width-1]=131072;input[32*width]=-120000;input.back()=131072;
         auto x=copy(d,input),res=copy(d,std::vector<float>(rows*cols,0.1f));
         auto ref=d.shared(rows*cols*4),out=d.shared(rows*cols*4);
-        for (uint32_t m:{2,21,24,33,48,64}) {
+        for (uint32_t m:{2,5,8,9,16,17,21,24,32,33,48,64}) {
             Commands cmd(d,p);
             dense(cmd,x,weights,res,res,ref,m,width,cols,WeightType::q8_0,10,1,true);
             Dispatch args{};
@@ -548,9 +550,9 @@ void argmax_and_rms(const Device& d,const Pipelines& pipes) {
     CHECK(slot_state[rows-1].stopped==3 && slot_state[rows-1].position==15);
 }
 
-void full_mma_attention_boundaries(const Device& device,const Pipelines& pipes) {
-    constexpr uint32_t width=160;
-    CHECK(pipes.get("enc_attn_mma_160").staticThreadgroupMemoryLength<=device.gpu.maxThreadgroupMemoryLength);
+template<uint32_t width>
+void mma_attention_boundaries(const Device& device,const Pipelines& pipes) {
+    CHECK(pipes.get(width==96 ? "enc_attn_mma_packed_96" : "enc_attn_mma_160").staticThreadgroupMemoryLength<=device.gpu.maxThreadgroupMemoryLength);
     auto run=[&](std::span<const uint32_t> lengths,float magnitude) {
         std::vector<Seq> ranges;
         std::vector<TileRef> tiles;
@@ -572,22 +574,26 @@ void full_mma_attention_boundaries(const Device& device,const Pipelines& pipes) 
         auto seq=device.shared(ranges.size()*sizeof(Seq)),tile=device.shared(tiles.size()*sizeof(TileRef));
         std::memcpy(seq.contents(),ranges.data(),seq.bytes);std::memcpy(tile.contents(),tiles.data(),tile.bytes);
         Dispatch p{};p.heads=1;p.head_dim=width;p.scale=1/(std::sqrt(float(width))*magnitude*magnitude);
-        Commands cmd(device,pipes);
-        cmd.groups("enc_attn_mma_160",{qgpu,kgpu,vgpu,out,seq,tile},MTLSizeMake(tiles.size(),1,1),128,&p,sizeof(p));
-        cmd.finish();
-        const auto* actual=static_cast<const float*>(out.contents());
+        if constexpr (width==160) {
+            Commands cmd(device,pipes);
+            cmd.groups("enc_attn_mma_160",{qgpu,kgpu,vgpu,out,seq,tile},MTLSizeMake(tiles.size(),1,1),128,&p,sizeof(p));
+            cmd.finish();
+        }
         auto packed=device.shared(tiles.size()*3*16*width*2),scales=device.shared(tiles.size()*3*4);
         auto packed_out=device.shared(out.bytes),direct_out=device.shared(out.bytes);
         Commands packed_cmd(device,pipes);
-        packed_cmd.groups("enc_attn_pack_160",{qgpu,kgpu,vgpu,packed,scales,seq,tile},
+        packed_cmd.groups(width==96 ? "enc_attn_pack_96" : "enc_attn_pack_160",{qgpu,kgpu,vgpu,packed,scales,seq,tile},
                           MTLSizeMake(tiles.size(),1,3),128,&p,sizeof(p));
-        packed_cmd.groups("enc_attn_mma_packed_160",{packed,scales,packed_out,seq,tile},
+        packed_cmd.groups(width==96 ? "enc_attn_mma_packed_96" : "enc_attn_mma_packed_160",{packed,scales,packed_out,seq,tile},
                           MTLSizeMake(tiles.size(),1,1),128,&p,sizeof(p));
-        packed_cmd.groups("enc_attn_mma_direct_160",{packed,scales,direct_out,seq,tile},
+        if constexpr (width==160) packed_cmd.groups("enc_attn_mma_direct_160",{packed,scales,direct_out,seq,tile},
                           MTLSizeMake(tiles.size(),1,1),128,&p,sizeof(p));
         packed_cmd.finish();
-        CHECK(std::equal(actual,actual+q.size(),static_cast<const float*>(packed_out.contents())));
-        CHECK(std::equal(actual,actual+q.size(),static_cast<const float*>(direct_out.contents())));
+        const auto* actual=static_cast<const float*>(packed_out.contents());
+        if constexpr (width==160) {
+            CHECK(std::equal(actual,actual+q.size(),static_cast<const float*>(out.contents())));
+            CHECK(std::equal(actual,actual+q.size(),static_cast<const float*>(direct_out.contents())));
+        }
         for (const auto range:ranges) {
             std::vector<double> scores(range.length);
             for (uint32_t i=0;i<range.length;++i) {
@@ -1036,7 +1042,8 @@ int main(int argc,char** argv) {
         wide_fused_gate(d,pipes);
         packed_q8_gate(d,pipes);
         packed_isolation(d,pipes);
-        full_mma_attention_boundaries(d,pipes);
+        mma_attention_boundaries<160>(d,pipes);
+        mma_attention_boundaries<96>(d,pipes);
         argmax_and_rms(d,pipes);
         paged_causality(d,pipes);
         full_decode_attention(d,pipes);

@@ -47,8 +47,8 @@ void compare_fast_logits(const char* label,const std::vector<float>& ref,const s
     CHECK(max_abs<=max_tol);
 }
 void fast_decode_logits_parity(const Device& device,const std::filesystem::path& cache,
-                               const std::filesystem::path& audio) {
-    const auto full_path=root/"models/cohere-transcribe-2-q8_0.gguf";
+                               const std::filesystem::path& audio,bool q4=false) {
+    const auto full_path=root/(q4 ? "models/cohere-transcribe-2-q4_0.gguf" : "models/cohere-transcribe-2-q8_0.gguf");
     if (!std::filesystem::exists(full_path)) return;
     const Cohere model(full_path);
     const Weights weights(device,model.gguf);
@@ -73,6 +73,24 @@ void fast_decode_logits_parity(const Device& device,const std::filesystem::path&
     encoder.run(arena,m,x,frames,mark);
     ref_dec.prepare(arena,x,cross);
     arena.rewind(keep);
+    if (q4) {
+        Pipelines production(device,cache,&model,0,false,true);
+        Decoder generation(device,production,model,weights);
+        const auto expected=ref_dec.run(arena,cross,prefix,1,12);
+        for (uint32_t n:{1,2,3,4}) {
+            arena.rewind(keep);
+            Counters counts(true);
+            const auto results=generation.run_batch(arena,std::vector<CrossCache>(n,cross),prefix,4,12);
+            CHECK(results.size()==n);
+            for (const auto& item:results)
+                CHECK(item.ids==expected.ids && item.decisions==expected.decisions);
+            const auto json=counts.json();
+            for (auto family:{"low_qkv_q4_0","low_gate_q4_0","low_cross_q4_0","low_dense_q4_0","low_head_q4_0"})
+                CHECK(json.find(family)!=std::string::npos);
+            CHECK(json.find(n==1 ? "decode_cross_128" : "decode_cross_fused")!=std::string::npos);
+        }
+        return;
+    }
     std::string ref_json,fast_json;
     std::vector<float> ref_step,fast_step;
     {
@@ -279,6 +297,50 @@ int main(int argc,char** argv) {
         const CrossCache copies[]{cross,cross};
         auto packed=decoder.run_batch(arena,copies,ids,8,0);
         CHECK(packed[0].ids==reference && packed[1].ids==reference);
+        {
+            const Pipelines production(device,cache,&model,0,false,true);
+            CHECK(production.nano_q8() && !pipes.nano_q8() && reference.size()>=8);
+            const Decoder generation(device,production,model,w);
+            {
+                arena.rewind(keep);
+                auto encoded=arena.floats(size_t(rows)*model.d);
+                const auto scratch=arena.mark();
+                auto features=arena.floats(size_t(frames)*model.mels);
+                mel.compute(samples,{static_cast<float*>(features.contents()),size_t(frames)*model.mels});
+                Counters counts(true);
+                Encoder(device,production,model,w,true).run(arena,features,encoded,frames,scratch);
+                CHECK(counts.json().find("enc_attn_mma_packed_96")!=std::string::npos);
+                double error=0;
+                for (size_t i=0;i<size_t(rows)*model.d;++i) {
+                    const double delta=static_cast<const float*>(encoded.contents())[i]-reference_encoder.get()[i];
+                    error+=delta*delta;
+                }
+                CHECK(std::sqrt(error/reference_sq)<0.02);
+            }
+            for (uint32_t n:{4,5,8,9,16,17,32}) {
+                arena.rewind(keep);
+                const std::vector<CrossCache> slots(n,cross);
+                Counters counts(true);
+                const auto results=generation.run_batch(arena,slots,ids,4,8);
+                CHECK(results.size()==n);
+                for (const auto& item:results) {
+                    CHECK(item.ids.size()==8 && item.decisions==8);
+                    CHECK(std::equal(item.ids.begin(),item.ids.end(),reference.begin(),reference.begin()+8));
+                }
+                const auto json=counts.json();
+                CHECK((json.find("low_gate_q8_0")!=std::string::npos)==(n<=4));
+                CHECK((json.find("dec_gate2_q8_0")!=std::string::npos)==(n>4));
+                CHECK((json.find("decode_down8_q8_0")!=std::string::npos)==(n>4));
+                CHECK((json.find("dec_mma8")!=std::string::npos)==(n>4 && n<=8));
+                CHECK((json.find("dec_mma_q8_0")!=std::string::npos)==(n>8));
+                CHECK(json.find("decode_cross_128")!=std::string::npos);
+                CHECK(json.find("decode_self_pair")!=std::string::npos);
+            }
+            const Pipelines diagnostic(device,cache,&model,0,true,true);
+            CHECK(!diagnostic.nano_q8() && !diagnostic.low_decode());
+            const Pipelines compact(device,cache,&model,0,false,false);
+            CHECK(!compact.nano_q8() && !compact.low_decode());
+        }
         // Silence and speech reach EOS at different positions.
         arena.rewind(keep);
         auto silence_encoded=arena.floats(size_t(short_cross.frames)*model.d);
@@ -319,5 +381,6 @@ int main(int argc,char** argv) {
         std::cout<<reference.size()<<" exact greedy IDs and heterogeneous rolling slots at K=1,4,8,16\n";
         cross_feed_pages(device,pipes,audio);
         fast_decode_logits_parity(device,cache,audio);
+        fast_decode_logits_parity(device,cache,audio,true);
     }
 }

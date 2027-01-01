@@ -8,9 +8,10 @@ inline float attention_half_scale(float magnitude) {
 }
 
 // Sixteen rows of one head. Zero fill stays inside the threadgroup tile.
+template<uint Width=160>
 inline float stage_attention_head(device const float* x,uint head,uint step,uint rows,
     threadgroup half* tile,threadgroup float* peaks,uint tid,uint simd,uint lane) {
-    constexpr uint Width=160,Rows=16,Threads=128;
+    constexpr uint Rows=16,Threads=128;
     float values[Rows*Width/Threads],peak=0;
     #pragma unroll
     for (uint i=0;i<Rows*Width/Threads;++i) {
@@ -29,13 +30,13 @@ inline float stage_attention_head(device const float* x,uint head,uint step,uint
     return scale;
 }
 
-template<bool Packed,uint Stride=160,bool Direct=false>
-inline void mma_attention_160(device const float* query,device const float* keys,device const float* values,
+template<bool Packed,uint Stride=160,bool Direct=false,uint Width=160>
+inline void mma_attention(device const float* query,device const float* keys,device const float* values,
     device const half* packed,device const float* scales,device float* output,device const Seq* sequences,
     device const TileRef* tiles,constant Dispatch& p,uint2 group,uint tid,uint simd,uint lane,
     threadgroup half* q,threadgroup half* kv,threadgroup half* prob,
     threadgroup float* scores,threadgroup float* peaks) {
-    constexpr uint Width=160,Tile=16,Threads=128;
+    constexpr uint Tile=16,Threads=128;
     const auto ref=tiles[group.x];
     const auto seq=sequences[ref.sequence];
     const uint head=group.y,stride=p.heads*Width,local=ref.row;
@@ -54,14 +55,14 @@ inline void mma_attention_160(device const float* query,device const float* keys
         qs=scales[qid*3];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-        qs=stage_attention_head(query+uint64_t(seq.offset+local)*stride,head,stride,qrows,q,peaks,tid,simd,lane);
+        qs=stage_attention_head<Width>(query+uint64_t(seq.offset+local)*stride,head,stride,qrows,q,peaks,tid,simd,lane);
     }
-    // Keep the ten PV fragments owned by each SIMD group in registers.
-    simdgroup_float8x8 numerator[10];
+    // Keep the PV fragments owned by each SIMD group in registers.
+    simdgroup_float8x8 numerator[Width/16];
     #pragma unroll
-    for (uint i=0;i<10;++i) numerator[i]=make_filled_simdgroup_matrix<float,8,8>(0);
+    for (uint i=0;i<Width/16;++i) numerator[i]=make_filled_simdgroup_matrix<float,8,8>(0);
     float row_max=-INFINITY,row_mass=0;
-    const uint q0=(simd/2)*8,k0=(simd%2)*8,v0=(simd%2)*80;
+    const uint q0=(simd/2)*8,k0=(simd%2)*8,v0=(simd%2)*(Width/2);
     for (uint start=0;start<seq.length;start+=Tile) {
         const auto offset=uint64_t(seq.offset+start)*stride;
         const uint n=min(Tile,seq.length-start);
@@ -78,7 +79,7 @@ inline void mma_attention_160(device const float* query,device const float* keys
             ks=scales[id*3+1];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            ks=stage_attention_head(keys+offset,head,stride,n,kv,peaks,tid,simd,lane);
+            ks=stage_attention_head<Width>(keys+offset,head,stride,n,kv,peaks,tid,simd,lane);
         }
         auto dot=make_filled_simdgroup_matrix<float,8,8>(0);
         #pragma unroll
@@ -153,7 +154,7 @@ inline void mma_attention_160(device const float* query,device const float* keys
             vs=scales[id*3+2];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            vs=stage_attention_head(values+offset,head,stride,n,kv,peaks,tid,simd,lane);
+            vs=stage_attention_head<Width>(values+offset,head,stride,n,kv,peaks,tid,simd,lane);
         }
         simdgroup_float8x8 factor;
         simdgroup_load(factor,scores+q0*Tile,Tile);
@@ -161,7 +162,7 @@ inline void mma_attention_160(device const float* query,device const float* keys
         simdgroup_load(p0,prob+q0*Tile,Tile);
         simdgroup_load(p1,prob+q0*Tile+8,Tile);
         #pragma unroll
-        for (uint i=0;i<80;i+=8) {
+        for (uint i=0;i<Width/2;i+=8) {
             simdgroup_half8x8 vlow,vhigh;
             if constexpr (Direct) {
                 simdgroup_load(vlow,vdev+v0+i,Width);
@@ -188,7 +189,7 @@ inline void mma_attention_160(device const float* query,device const float* keys
     auto dst=output+uint64_t(seq.offset+local+q0)*stride+head*Width+v0;
     auto staging=scores+simd*64;
     #pragma unroll
-    for (uint i=0;i<10;++i) {
+    for (uint i=0;i<Width/16;++i) {
         #pragma unroll
         for (uint j=0;j<2;++j) numerator[i].thread_elements()[j]/=mass.thread_elements()[j];
         if (q0+8<=qrows) {
@@ -212,7 +213,7 @@ kernel void enc_attn_mma_160(device const float* q [[buffer(0)]],device const fl
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half qt[2560],kv[2560],prob[256];
     threadgroup float scores[256],peaks[4];
-    mma_attention_160<false>(q,k,v,nullptr,nullptr,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
+    mma_attention<false>(q,k,v,nullptr,nullptr,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
 }
 
 kernel void enc_attn_mma_packed_160(device const half* packed [[buffer(0)]],device const float* scale [[buffer(1)]],
@@ -222,7 +223,17 @@ kernel void enc_attn_mma_packed_160(device const half* packed [[buffer(0)]],devi
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half qt[2560],kv[2560],prob[256];
     threadgroup float scores[256],peaks[4];
-    mma_attention_160<true>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
+    mma_attention<true>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
+}
+
+kernel void enc_attn_mma_packed_96(device const half* packed [[buffer(0)]],device const float* scale [[buffer(1)]],
+    device float* y [[buffer(2)]],device const Seq* sequences [[buffer(3)]],device const TileRef* tiles [[buffer(4)]],
+    constant Dispatch& p [[buffer(5)]],uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half qt[1536],kv[1536],prob[256];
+    threadgroup float scores[256],peaks[4];
+    mma_attention<true,96,false,96>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
 }
 
 kernel void enc_attn_mma_direct_160(device const half* packed [[buffer(0)]],device const float* scale [[buffer(1)]],
@@ -232,7 +243,7 @@ kernel void enc_attn_mma_direct_160(device const half* packed [[buffer(0)]],devi
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half prob[256];
     threadgroup float scores[256];
-    mma_attention_160<true,160,true>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,nullptr,nullptr,prob,scores,nullptr);
+    mma_attention<true,160,true>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,nullptr,nullptr,prob,scores,nullptr);
 }
 
 kernel void enc_attn_mma_padded_160(device const half* packed [[buffer(0)]],device const float* scale [[buffer(1)]],
@@ -242,22 +253,30 @@ kernel void enc_attn_mma_padded_160(device const half* packed [[buffer(0)]],devi
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half qt[16*168],kv[16*168],prob[256];
     threadgroup float scores[256],peaks[4];
-    mma_attention_160<true,168>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
+    mma_attention<true,168>(nullptr,nullptr,nullptr,packed,scale,y,sequences,tiles,p,group,tid,simd,lane,qt,kv,prob,scores,peaks);
 }
 
-kernel void enc_attn_pack_160(device const float* q [[buffer(0)]],device const float* k [[buffer(1)]],
+template<uint Width>
+kernel void enc_attn_pack(device const float* q [[buffer(0)]],device const float* k [[buffer(1)]],
     device const float* v [[buffer(2)]],device half* packed [[buffer(3)]],device float* scale [[buffer(4)]],
     device const Seq* sequences [[buffer(5)]],device const TileRef* tiles [[buffer(6)]],constant Dispatch& p [[buffer(7)]],
     uint3 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half temp[2560];
+    threadgroup half temp[(16*Width)];
     threadgroup float peaks[4];
     const auto ref=tiles[group.x];
     const auto seq=sequences[ref.sequence];
-    const uint stride=p.heads*160, id=(group.x*p.heads+group.y)*3+group.z;
+    const uint stride=p.heads*Width, id=(group.x*p.heads+group.y)*3+group.z;
     const auto input=(group.z==0?q:group.z==1?k:v)+uint64_t(seq.offset+ref.row)*stride;
-    const float factor=stage_attention_head(input,group.y,stride,min(16u,seq.length-ref.row),temp,peaks,tid,simd,lane);
-    for (uint i=tid;i<2560/4;i+=128)
-        reinterpret_cast<device half4*>(packed+id*2560)[i]=reinterpret_cast<threadgroup half4*>(temp)[i];
+    const float factor=stage_attention_head<Width>(input,group.y,stride,min(16u,seq.length-ref.row),temp,peaks,tid,simd,lane);
+    for (uint i=tid;i<(16*Width)/4;i+=128)
+        reinterpret_cast<device half4*>(packed+id*(16*Width))[i]=reinterpret_cast<threadgroup half4*>(temp)[i];
     if (tid==0) scale[id]=factor;
 }
+
+#define PACK_HEAD(N) \
+template [[host_name("enc_attn_pack_" #N)]] kernel void enc_attn_pack<N>(device const float*,device const float*, \
+    device const float*,device half*,device float*,device const Seq*,device const TileRef*,constant Dispatch&,uint3,uint,uint,uint);
+PACK_HEAD(96)
+PACK_HEAD(160)
+#undef PACK_HEAD
